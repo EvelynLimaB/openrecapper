@@ -83,8 +83,9 @@ export const Config = {
   // Where to email the summary + transcript links after each call (optional).
   SUMMARY_EMAIL_TO: process.env.SUMMARY_EMAIL_TO || '',
   // Number of days to keep raw audio files (.pcm, .wav) before auto-cleanup.
-  // Transcripts and metadata are always preserved. Default: 7 days.
-  RECORDING_RETENTION_DAYS: parseInt(process.env.RECORDING_RETENTION_DAYS || '7', 10),
+  // Set to 0 (default) to disable deletion entirely. Use a positive value only
+  // after configuring and verifying an independent backup/archive policy.
+  RECORDING_RETENTION_DAYS: parseInt(process.env.RECORDING_RETENTION_DAYS || '0', 10),
   // Minutes of silence (no opus packets from any user) before the bot
   // auto-leaves the voice channel. Generous default (20 min) to accommodate
   // study-group silent reading periods. Set to 0 to disable.

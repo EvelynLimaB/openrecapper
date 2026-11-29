@@ -5,14 +5,10 @@ import { Config } from '../config';
 /**
  * Automatic cleanup of old recording files.
  *
- * After a recording is transcribed and uploaded to R2, the raw audio files
- * (.pcm, combined.pcm, .wav) are no longer needed but are kept for a
- * configurable retention period (default 7 days) as redundancy.
- *
- * This service scans the recordings directory and removes large audio files
- * from sessions that are older than the retention period AND have been
- * successfully processed (transcript files exist). Small metadata files
- * (transcript.txt, transcript.srt, metadata.json, summary.md) are preserved.
+ * Raw audio deletion is disabled by default. Set RECORDING_RETENTION_DAYS to
+ * a positive number only after validating the backup policy for the files you
+ * intend to delete. The cleanup routine does not assume that transcript
+ * existence proves that the audio was archived successfully.
  */
 
 /** File extensions to delete during cleanup (case-insensitive). */
@@ -81,16 +77,22 @@ function isSessionProcessed(sessionDir: string): boolean {
  */
 export function cleanupOldRecordings(): CleanupResult {
   const retentionDays = Config.RECORDING_RETENTION_DAYS;
-  const retentionMs = retentionDays * 24 * 60 * 60 * 1000;
-  const cutoffTime = Date.now() - retentionMs;
-  const recordingsDir = Config.RECORDINGS_DIR;
-
   const result: CleanupResult = {
     scanned: 0,
     cleaned: 0,
     skipped: 0,
     bytesFreed: 0,
   };
+
+  // Fail closed: zero, negative, or invalid values must never delete user audio.
+  if (!Number.isFinite(retentionDays) || retentionDays <= 0) {
+    console.log('[RecordingCleanup] Disabled (RECORDING_RETENTION_DAYS <= 0); retaining all audio files.');
+    return result;
+  }
+
+  const retentionMs = retentionDays * 24 * 60 * 60 * 1000;
+  const cutoffTime = Date.now() - retentionMs;
+  const recordingsDir = Config.RECORDINGS_DIR;
 
   if (!fs.existsSync(recordingsDir)) {
     console.log('[RecordingCleanup] Recordings directory does not exist, nothing to clean');
