@@ -1,0 +1,15 @@
+{
+  "name": "ocr-gm-app",
+  "version": "0.1.0",
+  "private": true,
+  "description": "OpenRecapper GM desktop controller: global hotkeys that POST signed webhook commands.",
+  "license": "MIT",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "test": "node test-sign.js"
+  },
+  "devDependencies": {
+    "electron": "^38.0.0"
+  }
+}
