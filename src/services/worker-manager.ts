@@ -21,6 +21,11 @@ import {
   deliverAudioLinkMessages,
 } from './audio-link-delivery';
 import { PublicationResult } from './storage-service';
+import {
+  AudioDelivery,
+  shouldWarnAudioIncomplete,
+  writeDeliveryStatus,
+} from './delivery-status';
 
 export interface RecordingSession {
   guildId: string;
@@ -384,6 +389,9 @@ export class WorkerManager {
         }
       }
 
+      // Capture before stop() clears the worker's internal state.
+      const hadAudio = session.worker.hasReceivedAudio();
+
       let result: StopResult;
       try {
         result = await session.worker.stop();
@@ -399,6 +407,12 @@ export class WorkerManager {
       }
 
       const finalized = this.finalizeStoppedSession(session);
+
+      // Empty-session detection belongs to the single-flight finalization, so
+      // manual and automatic stops produce the same marker exactly once.
+      if (!hadAudio) {
+        this.writeEmptySessionMarker(result.sessionDir, session.channelId, stoppedAt);
+      }
 
       // Background work only for the stop call that owns finalization; a late
       // concurrent caller must not duplicate delivery.
@@ -912,31 +926,28 @@ export class WorkerManager {
     );
   }
 
-  private async writeDeliveryStatus(
+  private writeEmptySessionMarker(
     sessionDir: string,
-    status: {
-      audioDelivery: 'not-applicable' | 'not-attempted' | 'complete' | 'partial';
-      audioMessages: number;
-      audioMessagesExpected: number;
-      audioParts: number;
-      legacyRecording: boolean;
-      manifest: string | null;
-      reason: string;
-    },
-  ): Promise<boolean> {
+    channelId: string,
+    stoppedAt: number,
+  ): void {
     try {
-      const target = path.join(sessionDir, 'delivery-status.json');
-      const tmp = `${target}.tmp.${process.pid}`;
       fs.writeFileSync(
-        tmp,
-        JSON.stringify({ ...status, at: new Date().toISOString() }, null, 2) + '\n',
+        path.join(sessionDir, 'session.empty.json'),
+        JSON.stringify(
+          {
+            reason: 'no-audio',
+            channelId,
+            stoppedAt: new Date(stoppedAt).toISOString(),
+          },
+          null,
+          2,
+        ) + '\n',
         'utf8',
       );
-      fs.renameSync(tmp, target);
-      return true;
+      console.log(`[WorkerManager] Marked empty session (kept on disk): ${sessionDir}`);
     } catch (err) {
-      console.error('[WorkerManager] Failed to write delivery-status.json:', err);
-      return false;
+      console.error('[WorkerManager] Failed to mark empty session:', err);
     }
   }
 
@@ -1028,14 +1039,13 @@ export class WorkerManager {
            return null;
          }));
     const audioExists = artifacts.audioParts.length > 0 || artifacts.legacyRecording;
-    let audioDelivery: 'not-applicable' | 'not-attempted' | 'complete' | 'partial' =
-      audioExists ? 'not-attempted' : 'not-applicable';
+    let audioDelivery: AudioDelivery = audioExists ? 'not-attempted' : 'not-applicable';
     let audioMessages = 0;
     let audioMessagesExpected = 0;
 
     if (!target) {
       // No destination is not "partial": it is a distinct, recorded state.
-      await this.writeDeliveryStatus(artifacts.sessionDir, {
+      writeDeliveryStatus(artifacts.sessionDir, {
         audioDelivery,
         audioMessages,
         audioMessagesExpected,
@@ -1085,7 +1095,7 @@ export class WorkerManager {
       }
     }
 
-    const statusWrite = await this.writeDeliveryStatus(artifacts.sessionDir, {
+    const persistence = writeDeliveryStatus(artifacts.sessionDir, {
       audioDelivery,
       audioMessages,
       audioMessagesExpected,
@@ -1095,7 +1105,15 @@ export class WorkerManager {
       reason: 'delivered',
     });
 
-    if (audioDelivery === 'partial' || (!statusWrite && audioExists)) {
+    if (persistence === 'failed') {
+      console.error(
+        '[WorkerManager] Delivery status could not be persisted; ' +
+        'audio delivery result is unchanged.',
+      );
+    }
+
+    // A failed status write is NOT an audio delivery failure.
+    if (shouldWarnAudioIncomplete({ audioDelivery })) {
       try {
         await target.send({
           content:
@@ -1485,9 +1503,9 @@ export class WorkerManager {
     // Capture audio state BEFORE stop() (which may clear internal state)
     const hadAudio = session.worker.hasReceivedAudio();
 
-    // Single-flight teardown shared with the manual stop.
+    // Single-flight teardown shared with the manual stop. The empty-session
+    // marker is written by stopSession, so both paths behave the same.
     const result = await this.stopSession(session, 'silence');
-    const sessionDir = result.sessionDir;
 
     if (!result.finalized) {
       console.log(`[SilenceMonitor] Session ${channelId} was already finalized by another stop path`);
@@ -1498,24 +1516,6 @@ export class WorkerManager {
       `[SilenceMonitor] Stopped recording in channel ${channelId} ` +
       `(hadAudio=${hadAudio}, files=${result.fileCount})`
     );
-
-    // Never delete a session directory automatically. Mark it instead.
-    if (!hadAudio && fs.existsSync(sessionDir)) {
-      try {
-        fs.writeFileSync(
-          path.join(sessionDir, 'session.empty.json'),
-          JSON.stringify({
-            reason: 'no-audio',
-            channelId,
-            stoppedAt: new Date(session.stoppedAt ?? Date.now()).toISOString(),
-          }, null, 2) + '\n',
-          'utf8',
-        );
-        console.log(`[SilenceMonitor] Marked empty session (kept on disk): ${sessionDir}`);
-      } catch (err) {
-        console.error('[SilenceMonitor] Failed to mark empty session:', err);
-      }
-    }
 
     // Post a brief message to the text channel
     try {
