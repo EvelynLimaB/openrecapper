@@ -43,6 +43,16 @@ export class AmbiguousSessionError extends Error {
   }
 }
 
+export class SessionContentMismatchError extends Error {
+  constructor(
+    readonly sessionDir: string,
+    readonly reason: string,
+  ) {
+    super(`Session content does not match its manifest in ${sessionDir}: ${reason}`);
+    this.name = 'SessionContentMismatchError';
+  }
+}
+
 export class LegacySessionError extends Error {
   constructor(
     readonly sessionDir: string,
@@ -519,6 +529,17 @@ async function writeWavSegmentsLocked(
     // manifest with zero parts would be invalid, so nothing is published and
     // the empty-session marker (U2-C) handles the lifecycle instead.
     if (plan.entries.length === 0) {
+      // A valid manifest plus an empty source means the PCM was emptied or
+      // replaced after the generation. Publishing nothing would silently keep
+      // the old generation as if it were current, so this fails closed.
+      if (classification.status === 'valid') {
+        throw new SessionContentMismatchError(
+          sessionDir,
+          `source has no aligned audio but the manifest references ` +
+          `generation ${classification.manifest.audio.generation}`,
+        );
+      }
+
       console.warn(
         `[WavSegments] Source has no aligned audio (${sourceBytes} bytes); ` +
         `no manifest or generation was written (${sessionDir})`,

@@ -9,9 +9,11 @@ import {
   LegacySessionError,
   MANIFEST_NAME,
   ManifestInvalidError,
+  SessionContentMismatchError,
   classifySession,
   writeWavSegments,
 } from '../src/services/wav-segments';
+import { acquireSessionLock } from '../src/services/session-lock';
 
 function assert(condition: boolean, message: string): void {
   if (!condition) throw new Error(message);
@@ -170,6 +172,81 @@ async function main(): Promise<void> {
       assert(!fs.existsSync(path.join(emptyDir, 'segments')), 'empty session got segments');
       const classification = await classifySession(emptyDir);
       assert(classification.status === 'absent', `empty session classified as ${classification.status}`);
+    }
+
+    // 6b. A valid manifest plus an emptied source must fail closed instead of
+    // silently keeping the old generation as if it were current.
+    {
+      const staleRoot = path.join(root, 'stale_1_1000');
+      fs.mkdirSync(staleRoot, { recursive: true });
+      const stalePcm = path.join(staleRoot, 'combined.pcm');
+      fs.writeFileSync(stalePcm, Buffer.alloc(192000, 3));
+      await writeWavSegments(stalePcm, staleRoot, { segmentSeconds: 1 });
+
+      const beforeStale = readManifest(staleRoot);
+      fs.truncateSync(stalePcm, 0);
+
+      let staleFailed = false;
+      try {
+        await writeWavSegments(stalePcm, staleRoot, { segmentSeconds: 1 });
+      } catch (err) {
+        staleFailed = err instanceof SessionContentMismatchError;
+      }
+      assert(staleFailed, 'emptied source with a valid manifest must fail closed');
+
+      const afterStale = readManifest(staleRoot);
+      assert(
+        afterStale.audio.generation === beforeStale.audio.generation,
+        'manifest changed after the stale-source failure',
+      );
+      for (const part of afterStale.audio.parts) {
+        assert(fs.existsSync(path.join(staleRoot, part.file)), `old part removed: ${part.file}`);
+      }
+    }
+
+    // 6c. Crash residue: a stale staging directory is removed on the next run
+    // and the new generation is published; the old one is replaced only after.
+    {
+      const crashRoot = path.join(root, 'crash_1_1000');
+      fs.mkdirSync(crashRoot, { recursive: true });
+      const crashPcm = path.join(crashRoot, 'combined.pcm');
+      fs.writeFileSync(crashPcm, Buffer.alloc(192000, 6));
+
+      const first = await writeWavSegments(crashPcm, crashRoot, { segmentSeconds: 1 });
+      const staging = path.join(crashRoot, 'segments', '.staging-crash');
+      fs.mkdirSync(staging, { recursive: true });
+      fs.writeFileSync(path.join(staging, 'partial.wav'), Buffer.alloc(16));
+
+      fs.appendFileSync(crashPcm, Buffer.alloc(FRAME_BYTES, 1));
+      const second = await writeWavSegments(crashPcm, crashRoot, { segmentSeconds: 1 });
+
+      assert(!fs.existsSync(staging), 'stale staging survived');
+      assert(second.generation !== first.generation, 'generation did not change');
+      const manifest = readManifest(crashRoot);
+      assert(manifest.audio.generation === second.generation, 'manifest not republished');
+      for (const part of manifest.audio.parts) {
+        assert(fs.existsSync(path.join(crashRoot, part.file)), `new part missing: ${part.file}`);
+      }
+    }
+
+    // 6d. Concurrent generation is refused by the session lock.
+    {
+      const lockedRoot = path.join(root, 'locked_1_1000');
+      fs.mkdirSync(lockedRoot, { recursive: true });
+      const lockedPcm = path.join(lockedRoot, 'combined.pcm');
+      fs.writeFileSync(lockedPcm, Buffer.alloc(192000, 2));
+
+      const lock = await acquireSessionLock(lockedRoot, 'test-holder');
+      let blocked = false;
+      try {
+        await writeWavSegments(lockedPcm, lockedRoot, { segmentSeconds: 1 });
+      } catch (err) {
+        blocked = err instanceof Error && /locked/i.test(err.message);
+      } finally {
+        await lock.release();
+      }
+      assert(blocked, 'concurrent generation was not refused');
+      assert(!fs.existsSync(path.join(lockedRoot, MANIFEST_NAME)), 'locked run published a manifest');
     }
 
     // 7. Legacy session: no generation, explicit refusal.
