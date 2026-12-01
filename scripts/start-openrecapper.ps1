@@ -30,9 +30,9 @@ param(
 
 $ErrorActionPreference = 'Continue'
 
-# Job objects guarantee that descendants die with the helper even when the
-# root process has already exited. Used on timeout and after a normal exit so
-# no auxiliary process can be left behind.
+# Job objects bound the lifetime of everything a command spawns. They are
+# terminated when the command fails or times out, and only closed when it
+# succeeds: Podman's machine helpers (win-sshproxy.exe) must keep running.
 if (-not ('OcrJobNative' -as [type])) {
     Add-Type -TypeDefinition @'
 using System;
@@ -244,12 +244,19 @@ function Invoke-Native {
         $killed = Stop-ProcessTree -ProcessId $process.Id
     }
 
-    # Kill the whole job, including descendants that outlived the root. This
-    # runs on success too, so no auxiliary process is left behind.
-    if ($jobHandle -ne [IntPtr]::Zero) {
+    $hasExited = $false
+    try { $hasExited = $process.HasExited } catch { }
+
+    $exitCode = 124
+    if (-not $timedOut -and $hasExited) {
+        try { $exitCode = $process.ExitCode } catch { $exitCode = -1 }
+    }
+
+    # A failed operation owns everything it spawned: terminate the job BEFORE
+    # draining, so dead descendants release their inherited pipes.
+    $cleanupRequired = $timedOut -or (-not $hasExited) -or ($exitCode -ne 0)
+    if ($cleanupRequired -and $jobHandle -ne [IntPtr]::Zero) {
         try { [void][OcrJobNative]::TerminateJobObject($jobHandle, 1) } catch { }
-        try { [void][OcrJobNative]::CloseHandle($jobHandle) } catch { }
-        $jobHandle = [IntPtr]::Zero
     }
 
     # If a descendant still holds the pipe, WaitAll times out and we report
@@ -274,14 +281,6 @@ function Invoke-Native {
         try { $stderr = $stderrTask.Result } catch { }
     }
 
-    $hasExited = $false
-    try { $hasExited = $process.HasExited } catch { }
-
-    $exitCode = 124
-    if (-not $timedOut -and $hasExited) {
-        try { $exitCode = $process.ExitCode } catch { $exitCode = -1 }
-    }
-
     if ($hasExited) {
         try { $process.Dispose() } catch { }
     }
@@ -296,6 +295,26 @@ function Invoke-Native {
 
     if ($SimulateTreeUnconfirmed -eq 'true') {
         $treeConfirmed = $false
+    }
+
+    # Job lifecycle policy, measured against Podman 6.0.2 with the WSL
+    # provider:
+    #   - a successful `podman machine start` leaves win-sshproxy.exe (owner of
+    #     the machine API socket), wslhost.exe and conhost.exe running;
+    #   - those helpers MUST outlive the command. Terminating the job on success
+    #     kills the proxy, and the next podman call fails with
+    #     "connection refused" while `machine list` still reports Running;
+    #   - the pipes drain in under 10 ms, so the helpers do not hold stdio.
+    # Therefore, on success the handle is only closed: a job without
+    # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE does not kill its members on close.
+    # A command that exited 0 but left the tree unconfirmed is a failure, and
+    # its job is terminated here.
+    if ($jobHandle -ne [IntPtr]::Zero) {
+        if (-not $cleanupRequired -and -not $treeConfirmed) {
+            try { [void][OcrJobNative]::TerminateJobObject($jobHandle, 1) } catch { }
+        }
+        try { [void][OcrJobNative]::CloseHandle($jobHandle) } catch { }
+        $jobHandle = [IntPtr]::Zero
     }
 
     return [pscustomobject]@{
@@ -326,6 +345,20 @@ function Exit-TreeUnconfirmed {
 }
 
 Rotate-Log
+
+# Test seams are opt-in through the environment so a production invocation
+# cannot disable the protections by accident.
+if ($env:OCR_ALLOW_TEST_SEAMS -ne '1') {
+    if ($DisableJobObject -eq 'true') {
+        Write-Log 'AVISO: -DisableJobObject ignorado (OCR_ALLOW_TEST_SEAMS != 1).'
+        $DisableJobObject = 'false'
+    }
+    if ($SimulateTreeUnconfirmed -eq 'true') {
+        Write-Log 'AVISO: -SimulateTreeUnconfirmed ignorado (OCR_ALLOW_TEST_SEAMS != 1).'
+        $SimulateTreeUnconfirmed = 'false'
+    }
+}
+
 Write-Log 'Verificando Podman Machine...'
 
 if (-not (Test-Path -LiteralPath $PodmanExe)) {

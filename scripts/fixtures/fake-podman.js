@@ -57,6 +57,9 @@ if (command === 'machine' && argv[1] === 'start') {
 }
 
 if (command === 'inspect') {
+  // All descendants below are `detached: true`: on Windows a non-detached
+  // child is tied to its parent, so it would die exactly when the fake exits
+  // and could never model a helper that outlives the command.
   // Hold one of the pipes open through a descendant. Used to prove that pipe
   // draining is bounded by the global deadline.
   if (state.holdStdio && !state.heldPid) {
@@ -66,6 +69,7 @@ if (command === 'inspect') {
         state.holdStdio === 'stdout' ? 'inherit' : 'ignore',
         state.holdStdio === 'stderr' ? 'inherit' : 'ignore',
       ],
+      detached: true,
     });
     const next = readState();
     next.heldPid = child.pid;
@@ -73,12 +77,25 @@ if (command === 'inspect') {
     fs.writeFileSync(path.join(path.dirname(statePath), 'held.pid'), String(child.pid));
   }
 
-  // Descendant that outlives the root: the job object must kill it after the
-  // parent exits, before the watchdog reports success.
+  // Descendant that finishes on its own shortly after the root exits.
+  if (state.spawnShortLivedOnInspect && !state.shortLivedPid) {
+    const child = spawn(process.execPath, ['-e', 'setTimeout(()=>{},400)'], {
+      stdio: 'ignore',
+      detached: true,
+    });
+    const next = readState();
+    next.shortLivedPid = child.pid;
+    writeState(next);
+    fs.writeFileSync(path.join(path.dirname(statePath), 'shortlived.pid'), String(child.pid));
+  }
+
+  // Descendant that outlives the root. On a successful run the job object is
+  // only closed, so this child must still be alive afterwards; on failure the
+  // job is terminated and it must be gone.
   if (state.spawnDetachedOnInspect && !state.detachedPid) {
     const child = spawn(process.execPath, ['-e', 'setTimeout(()=>{},120000)'], {
       stdio: 'ignore',
-      detached: false,
+      detached: true,
     });
     const next = readState();
     next.detachedPid = child.pid;
@@ -91,7 +108,7 @@ if (command === 'inspect') {
   if (state.spawnOnInspect && !state.spawnedPid) {
     const child = spawn(process.execPath, ['-e', 'setTimeout(()=>{},120000)'], {
       stdio: 'ignore',
-      detached: false,
+      detached: true,
     });
     const next = readState();
     next.spawnedPid = child.pid;

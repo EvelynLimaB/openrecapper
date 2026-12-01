@@ -109,6 +109,7 @@ function Invoke-Case {
     $env:OCR_FAKE_LOG = $callLog
     $env:OCR_TASKKILL_MARKER = $TaskkillMarker
     $env:OCR_TASKKILL_MODE = $TaskkillMode
+    $env:OCR_ALLOW_TEST_SEAMS = '1'
     if ($TaskkillMarker) {
         Set-Content -LiteralPath $TaskkillMarker -Value '' -Encoding ASCII
     }
@@ -195,6 +196,7 @@ function Invoke-Test {
         Remove-Item Env:\OCR_FAKE_LOG -ErrorAction SilentlyContinue
         Remove-Item Env:\OCR_TASKKILL_MARKER -ErrorAction SilentlyContinue
         Remove-Item Env:\OCR_TASKKILL_MODE -ErrorAction SilentlyContinue
+        Remove-Item Env:\OCR_ALLOW_TEST_SEAMS -ErrorAction SilentlyContinue
     }
 }
 
@@ -431,8 +433,8 @@ Invoke-Test -Name 'kills descendant processes on timeout' -Body {
 }
 
 # --- 10. Child holds stdout open ------------------------------------------
-Invoke-Test -Name 'bounds pipe draining when a child holds stdout' -Body {
-    $case = Invoke-Case -Name 'hold-stdout' -ExpectedExit 0 -HarnessTimeoutMs 40000 -Params @{
+Invoke-Test -Name 'reports an unconfirmed tree when a child holds stdout' -Body {
+    $case = Invoke-Case -Name 'hold-stdout' -ExpectedExit 5 -HarnessTimeoutMs 40000 -Params @{
         ReadyTimeoutSeconds = 8
         ProbeTimeoutSeconds = 2
         TotalBudgetSeconds = 12
@@ -446,12 +448,20 @@ Invoke-Test -Name 'bounds pipe draining when a child holds stdout' -Body {
 
     $heldPid = 0
     try {
-        Assert-LogLine -Log $case.Log -Message 'OpenRecapper está ativo (health=healthy).'
+        Assert-True ($case.Log -match 'pipes ou descendentes ainda ativos') `
+            "unconfirmed tree was not reported`n--- log ---`n$($case.Log)"
+        Assert-True ($case.Log -notmatch 'health=') 'health ran after an unconfirmed tree'
         Assert-True ($case.Elapsed -le 15) "pipe draining exceeded the budget: $($case.Elapsed)s"
         $heldPath = Join-Path $case.Dir 'held.pid'
         if (Test-Path -LiteralPath $heldPath) {
             $heldPid = [int](Get-Content -LiteralPath $heldPath -Raw)
         }
+        $deadline = (Get-Date).AddSeconds(2)
+        while ((Get-Date) -lt $deadline -and (Get-Process -Id $heldPid -ErrorAction SilentlyContinue)) {
+            Start-Sleep -Milliseconds 100
+        }
+        Assert-True ($null -eq (Get-Process -Id $heldPid -ErrorAction SilentlyContinue)) `
+            "held child $heldPid survived the cleanup"
     } finally {
         Stop-LeftoverPids -Pids @($heldPid)
         Remove-Item -LiteralPath $case.Dir -Recurse -Force -ErrorAction SilentlyContinue
@@ -459,8 +469,8 @@ Invoke-Test -Name 'bounds pipe draining when a child holds stdout' -Body {
 }
 
 # --- 11. Child holds stderr open ------------------------------------------
-Invoke-Test -Name 'bounds pipe draining when a child holds stderr' -Body {
-    $case = Invoke-Case -Name 'hold-stderr' -ExpectedExit 0 -HarnessTimeoutMs 40000 -Params @{
+Invoke-Test -Name 'reports an unconfirmed tree when a child holds stderr' -Body {
+    $case = Invoke-Case -Name 'hold-stderr' -ExpectedExit 5 -HarnessTimeoutMs 40000 -Params @{
         ReadyTimeoutSeconds = 8
         ProbeTimeoutSeconds = 2
         TotalBudgetSeconds = 12
@@ -474,12 +484,20 @@ Invoke-Test -Name 'bounds pipe draining when a child holds stderr' -Body {
 
     $heldPid = 0
     try {
-        Assert-LogLine -Log $case.Log -Message 'OpenRecapper está ativo (health=healthy).'
+        Assert-True ($case.Log -match 'pipes ou descendentes ainda ativos') `
+            "unconfirmed tree was not reported`n--- log ---`n$($case.Log)"
+        Assert-True ($case.Log -notmatch 'health=') 'health ran after an unconfirmed tree'
         Assert-True ($case.Elapsed -le 15) "pipe draining exceeded the budget: $($case.Elapsed)s"
         $heldPath = Join-Path $case.Dir 'held.pid'
         if (Test-Path -LiteralPath $heldPath) {
             $heldPid = [int](Get-Content -LiteralPath $heldPath -Raw)
         }
+        $deadline = (Get-Date).AddSeconds(2)
+        while ((Get-Date) -lt $deadline -and (Get-Process -Id $heldPid -ErrorAction SilentlyContinue)) {
+            Start-Sleep -Milliseconds 100
+        }
+        Assert-True ($null -eq (Get-Process -Id $heldPid -ErrorAction SilentlyContinue)) `
+            "held child $heldPid survived the cleanup"
     } finally {
         Stop-LeftoverPids -Pids @($heldPid)
         Remove-Item -LiteralPath $case.Dir -Recurse -Force -ErrorAction SilentlyContinue
@@ -622,8 +640,8 @@ Invoke-Test -Name 'recovers when taskkill fails' -Body {
     }
 }
 
-# --- 12d. Descendant outliving the root is killed before success -----------
-Invoke-Test -Name 'kills a descendant that outlives the root' -Body {
+# --- 12d. A persistent descendant survives a successful run --------------
+Invoke-Test -Name 'keeps a persistent descendant after a successful run' -Body {
     $case = Invoke-Case -Name 'detached-descendant' -ExpectedExit 0 -HarnessTimeoutMs 30000 -Params @{
         ReadyTimeoutSeconds = 8
         ProbeTimeoutSeconds = 2
@@ -643,8 +661,8 @@ Invoke-Test -Name 'kills a descendant that outlives the root' -Body {
         $detachedPid = [int](Get-Content -LiteralPath $pidPath -Raw)
 
         Start-Sleep -Milliseconds 500
-        Assert-True ($null -eq (Get-Process -Id $detachedPid -ErrorAction SilentlyContinue)) `
-            "detached descendant $detachedPid survived a successful run"
+        Assert-True ($null -ne (Get-Process -Id $detachedPid -ErrorAction SilentlyContinue)) `
+            "persistent descendant $detachedPid was killed by a successful run"
         Assert-LogLine -Log $case.Log -Message 'OpenRecapper está ativo (health=healthy).'
     } finally {
         Stop-LeftoverPids -Pids @($detachedPid)
@@ -674,6 +692,105 @@ Invoke-Test -Name 'fails when the tree cannot be confirmed' -Body {
         Assert-True ($case.Log -notmatch 'health=') 'health ran after an unconfirmed tree'
     } finally {
         foreach ($call in $case.Calls) { Stop-LeftoverPids -Pids @([int]$call.pid) }
+        Remove-Item -LiteralPath $case.Dir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# --- 12f. Short-lived descendant exits on its own after success -----------
+Invoke-Test -Name 'reaps a short-lived descendant on success' -Body {
+    $case = Invoke-Case -Name 'short-lived-child' -ExpectedExit 0 -HarnessTimeoutMs 30000 -Params @{
+        ReadyTimeoutSeconds = 8
+        ProbeTimeoutSeconds = 2
+        TotalBudgetSeconds = 15
+    } -State @{
+        infoOk = $true
+        containerExists = $true
+        containerRunning = $true
+        health = 'healthy'
+        spawnShortLivedOnInspect = $true
+    }
+
+    $shortPid = 0
+    try {
+        $pidPath = Join-Path $case.Dir 'shortlived.pid'
+        Assert-True (Test-Path -LiteralPath $pidPath) 'fake did not spawn a short-lived descendant'
+        $shortPid = [int](Get-Content -LiteralPath $pidPath -Raw)
+        $deadline = (Get-Date).AddSeconds(3)
+        while ((Get-Date) -lt $deadline -and (Get-Process -Id $shortPid -ErrorAction SilentlyContinue)) {
+            Start-Sleep -Milliseconds 100
+        }
+        Assert-True ($null -eq (Get-Process -Id $shortPid -ErrorAction SilentlyContinue)) `
+            "short-lived descendant $shortPid did not exit"
+        Assert-LogLine -Log $case.Log -Message 'OpenRecapper está ativo (health=healthy).'
+    } finally {
+        Stop-LeftoverPids -Pids @($shortPid)
+        Remove-Item -LiteralPath $case.Dir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# --- 12g. A failed command does not leave descendants alive ---------------
+Invoke-Test -Name 'kills the descendants of a failed command' -Body {
+    $case = Invoke-Case -Name 'failed-command-child' -ExpectedExit 3 -HarnessTimeoutMs 30000 -Params @{
+        ReadyTimeoutSeconds = 8
+        ProbeTimeoutSeconds = 2
+        TotalBudgetSeconds = 15
+    } -State @{
+        infoOk = $true
+        containerExists = $false
+        spawnDetachedOnInspect = $true
+    }
+
+    $detachedPid = 0
+    try {
+        $pidPath = Join-Path $case.Dir 'detached.pid'
+        Assert-True (Test-Path -LiteralPath $pidPath) 'fake did not spawn a descendant'
+        $detachedPid = [int](Get-Content -LiteralPath $pidPath -Raw)
+        $deadline = (Get-Date).AddSeconds(2)
+        while ((Get-Date) -lt $deadline -and (Get-Process -Id $detachedPid -ErrorAction SilentlyContinue)) {
+            Start-Sleep -Milliseconds 100
+        }
+        Assert-True ($null -eq (Get-Process -Id $detachedPid -ErrorAction SilentlyContinue)) `
+            "descendant $detachedPid survived a failed command"
+        Assert-True ($case.Log -match 'container openrecapper não existe') `
+            "failure was not reported`n--- log ---`n$($case.Log)"
+    } finally {
+        Stop-LeftoverPids -Pids @($detachedPid)
+        Remove-Item -LiteralPath $case.Dir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# --- 12h. Timeout kills every descendant ---------------------------------
+Invoke-Test -Name 'kills every descendant on timeout' -Body {
+    $case = Invoke-Case -Name 'timeout-many-children' -ExpectedExit 5 -HarnessTimeoutMs 40000 -Params @{
+        ReadyTimeoutSeconds = 5
+        ProbeTimeoutSeconds = 2
+        TotalBudgetSeconds = 20
+    } -State @{
+        infoOk = $true
+        containerExists = $true
+        containerRunning = $true
+        inspectDelayMs = 60000
+        spawnOnInspect = $true
+        spawnDetachedOnInspect = $true
+    }
+
+    $pids = @()
+    try {
+        foreach ($name in @('child.pid', 'detached.pid')) {
+            $pidPath = Join-Path $case.Dir $name
+            Assert-True (Test-Path -LiteralPath $pidPath) "fake did not spawn $name"
+            $pids += [int](Get-Content -LiteralPath $pidPath -Raw)
+        }
+        foreach ($childPid in $pids) {
+            $deadline = (Get-Date).AddSeconds(2)
+            while ((Get-Date) -lt $deadline -and (Get-Process -Id $childPid -ErrorAction SilentlyContinue)) {
+                Start-Sleep -Milliseconds 100
+            }
+            Assert-True ($null -eq (Get-Process -Id $childPid -ErrorAction SilentlyContinue)) `
+                "descendant $childPid survived a timeout"
+        }
+    } finally {
+        Stop-LeftoverPids -Pids $pids
         Remove-Item -LiteralPath $case.Dir -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
