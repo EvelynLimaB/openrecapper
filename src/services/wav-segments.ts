@@ -129,6 +129,8 @@ export interface WriteWavOptions {
    * never exposed through Config, environment variables, Discord or the API.
    */
   onBeforePublish?: () => Promise<void> | void;
+  /** Test seam: inject a failing part stream. Never set in production. */
+  createPartStream?: (filePath: string) => Writable;
 }
 
 /**
@@ -222,22 +224,66 @@ async function sha256Range(filePath: string, limitBytes?: number): Promise<strin
   return hash.digest('hex');
 }
 
-function writeChunk(stream: Writable, chunk: Buffer): Promise<void> {
-  return new Promise<void>((resolve, reject) => {
-    const ok = stream.write(chunk, (err) => {
-      if (err) reject(err);
-    });
-    if (ok) resolve();
-    else stream.once('drain', resolve);
-  });
-}
+/**
+ * Serializes writes to one part stream and keeps a single permanent error
+ * listener for the stream lifetime.
+ *
+ * The write callback is the completion signal: it fires after the chunk was
+ * flushed (which also covers backpressure). We deliberately do NOT resolve on
+ * `drain`, because a later callback error would then be lost. A permanent
+ * listener also prevents an async 'error' between two writes from becoming an
+ * unhandled event.
+ */
+export class WavStreamWriter {
+  private error: Error | null = null;
+  private closed = false;
+  private pendingReject: ((error: Error) => void) | null = null;
 
-function endStream(stream: Writable): Promise<void> {
-  return new Promise<void>((resolve, reject) => {
-    stream.once('finish', resolve);
-    stream.once('error', reject);
-    stream.end();
-  });
+  constructor(private readonly stream: Writable) {
+    stream.on('error', (err: Error) => {
+      if (!this.error) this.error = err;
+      const reject = this.pendingReject;
+      this.pendingReject = null;
+      reject?.(err);
+    });
+
+    stream.on('close', () => {
+      this.closed = true;
+      if (!this.error) {
+        const reject = this.pendingReject;
+        this.pendingReject = null;
+        reject?.(new Error('Stream closed before the operation completed'));
+      }
+    });
+  }
+
+  write(chunk: Buffer): Promise<void> {
+    if (this.error) return Promise.reject(this.error);
+    if (this.closed) return Promise.reject(new Error('Stream is already closed'));
+
+    return new Promise<void>((resolve, reject) => {
+      this.pendingReject = reject;
+      this.stream.write(chunk, (err) => {
+        this.pendingReject = null;
+        if (err) reject(err);
+        else resolve();
+      });
+    });
+  }
+
+  finish(): Promise<void> {
+    if (this.error) return Promise.reject(this.error);
+    if (this.closed) return Promise.reject(new Error('Stream is already closed'));
+
+    return new Promise<void>((resolve, reject) => {
+      this.pendingReject = reject;
+      this.stream.once('finish', () => {
+        this.pendingReject = null;
+        resolve();
+      });
+      this.stream.end();
+    });
+  }
 }
 
 async function validateWavFile(filePath: string, expectedDataBytes: number): Promise<void> {
@@ -469,6 +515,25 @@ async function writeWavSegmentsLocked(
 
     const sourceSha256 = await sha256Range(pcmPath, plan.alignedBytes);
 
+    // A zero-byte (or sub-frame) source has no segments. Publishing a v2
+    // manifest with zero parts would be invalid, so nothing is published and
+    // the empty-session marker (U2-C) handles the lifecycle instead.
+    if (plan.entries.length === 0) {
+      console.warn(
+        `[WavSegments] Source has no aligned audio (${sourceBytes} bytes); ` +
+        `no manifest or generation was written (${sessionDir})`,
+      );
+      return {
+        parts: [],
+        sourceBytes,
+        alignedBytes: 0,
+        discardedBytes: sourceBytes,
+        sourceSha256,
+        generation: '',
+        reused: false,
+      };
+    }
+
     if (
       classification.status === 'valid' &&
       (await manifestPartsAreValid(
@@ -510,28 +575,30 @@ async function writeWavSegmentsLocked(
         const fileName = partFileName(entry.index);
         const absolute = path.join(stagingDir, fileName);
 
-        const input = createReadStream(pcmPath, {
-          start: entry.offsetBytes,
-          end: entry.offsetBytes + entry.dataSize - 1,
-          highWaterMark: 1024 * 1024,
-        });
-        input.on('error', () => undefined);
+        const createPartStream =
+          options.createPartStream ?? ((filePath: string) => createWriteStream(filePath));
+        const output = createPartStream(absolute);
+        const writer = new WavStreamWriter(output);
 
-        const output = createWriteStream(absolute);
-        output.on('error', () => undefined);
-
+        let input: fs.ReadStream | null = null;
         try {
-          await writeChunk(output, wavHeader(entry.dataSize));
+          await writer.write(wavHeader(entry.dataSize));
+
+          input = createReadStream(pcmPath, {
+            start: entry.offsetBytes,
+            end: entry.offsetBytes + entry.dataSize - 1,
+            highWaterMark: 1024 * 1024,
+          });
 
           for await (const chunk of input) {
             const buf = chunk as Buffer;
             hashWhileReading.update(buf);
-            await writeChunk(output, buf);
+            await writer.write(buf);
           }
 
-          await endStream(output);
+          await writer.finish();
         } finally {
-          input.destroy();
+          if (input) input.destroy();
           output.destroy();
         }
 

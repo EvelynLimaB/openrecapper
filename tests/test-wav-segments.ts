@@ -156,7 +156,23 @@ async function main(): Promise<void> {
     }
     assert(mutated, 'source mutation must be detected');
 
-    // 6. Legacy session: no generation, explicit refusal.
+    // 6. Zero-byte source: no manifest, no generation, no invalid v2 schema.
+    {
+      const emptyDir = path.join(root, 'empty_1_1000');
+      fs.mkdirSync(emptyDir, { recursive: true });
+      const emptyPcm = path.join(emptyDir, 'combined.pcm');
+      fs.writeFileSync(emptyPcm, Buffer.alloc(0));
+
+      const empty = await writeWavSegments(emptyPcm, emptyDir, { segmentSeconds: 1 });
+      assert(empty.parts.length === 0, 'zero-byte source produced parts');
+      assert(empty.alignedBytes === 0, 'zero-byte alignedBytes');
+      assert(!fs.existsSync(path.join(emptyDir, MANIFEST_NAME)), 'empty manifest was published');
+      assert(!fs.existsSync(path.join(emptyDir, 'segments')), 'empty session got segments');
+      const classification = await classifySession(emptyDir);
+      assert(classification.status === 'absent', `empty session classified as ${classification.status}`);
+    }
+
+    // 7. Legacy session: no generation, explicit refusal.
     const legacyDir = path.join(root, 'legacy_1_1000');
     fs.mkdirSync(legacyDir, { recursive: true });
     fs.writeFileSync(path.join(legacyDir, LEGACY_WAV_NAME), Buffer.alloc(100));
