@@ -7,9 +7,11 @@ import {
 } from '@discordjs/voice';
 import * as dgVoice from '@discordjs/voice';
 import path from 'path';
+import { Readable } from 'stream';
 import { Client } from 'discord.js';
 import { OpusDecodingStream } from '../services/opus-decoder';
 import { RecordingSink } from '../services/recording-sink';
+import { SubscriptionDrain } from '../services/subscription-drain';
 import { LiveTranscriptionService } from '../services/live-transcription-service';
 
 export interface VoiceWorkerOptions {
@@ -22,6 +24,8 @@ export interface VoiceWorkerOptions {
   liveTranscription?: LiveTranscriptionService;
   /** Test seam. Defaults to `new RecordingSink({ filePath })`. */
   createSink?: (filePath: string) => RecordingSink;
+  /** Test seam. Decoder drain budget before declaring audio loss. */
+  decoderDrainTimeoutMs?: number;
 }
 
 export interface StopResult {
@@ -38,10 +42,8 @@ interface UserStream {
   filePath: string;
   sink: RecordingSink;
   decoder: OpusDecodingStream;
-  /** The current opus subscription; destroyed first during stop(). */
-  opusStream: NodeJS.ReadableStream & { destroy: () => void };
-  /** Resolves when the decoder has emitted its last chunk. */
-  done: Promise<void>;
+  /** Ends the subscription with EOF and waits for the decoder to drain. */
+  drain: SubscriptionDrain;
   userId: string;
   startedAt: number; // Date.now() when this user's stream first started writing
 }
@@ -49,6 +51,7 @@ interface UserStream {
 export class VoiceWorker {
   private options: VoiceWorkerOptions;
   private connection: VoiceConnection | null = null;
+  private receiver: { subscriptions?: Map<string, unknown> } | null = null;
   private userStreams: Map<string, UserStream> = new Map();
   private speaking: Set<string> = new Set();
   private sessionStartedAt: number = 0;
@@ -152,6 +155,7 @@ export class VoiceWorker {
 
     // Listen for audio
     const receiver = this.connection.receiver;
+    this.receiver = receiver;
 
     console.log(
       `[VoiceWorker] Receiver ready, listening for speaking events...`
@@ -379,10 +383,14 @@ export class VoiceWorker {
 
     opusStream.pipe(decoder);
 
-    // The decoder — not the opus stream — is the last writer. Detaching on
-    // opusStream 'end' would drop frames still buffered in the decoder.
-    let resolveDone!: () => void;
-    const done = new Promise<void>((resolve) => { resolveDone = resolve; });
+    // The drain ends the subscription with EOF (after the receiver stops
+    // pushing) and waits for the decoder to consume every accepted packet.
+    const subscriptions = this.receiver?.subscriptions;
+    const drain = new SubscriptionDrain(
+      opusStream as unknown as Readable & { push: (chunk: unknown) => boolean },
+      decoder,
+      subscriptions ? () => { subscriptions.delete(userId); } : undefined,
+    );
 
     let released = false;
     const releaseSubscription = () => {
@@ -397,7 +405,6 @@ export class VoiceWorker {
       // detach() ignores a stale decoder, so an old release cannot detach the
       // subscription that replaced it.
       sink.detach(decoder);
-      resolveDone();
     };
 
     decoder.once('end', releaseSubscription);
@@ -421,8 +428,7 @@ export class VoiceWorker {
       filePath,
       sink,
       decoder,
-      opusStream,
-      done,
+      drain,
       userId,
       startedAt: now,
     });
@@ -447,25 +453,26 @@ export class VoiceWorker {
   }
 
   private async doStop(): Promise<StopResult> {
-    // 1. Stop the Opus input for every subscription. The connection itself is
-    //    destroyed only after the buffered bytes have been flushed.
+    // 1. Stop new packets at the receiver and signal EOF. destroy() would
+    //    discard packets that were already accepted, so it is not used here.
     const entries = Array.from(this.userStreams.values());
     for (const entry of entries) {
-      try {
-        entry.opusStream.destroy();
-      } catch {
-        // Already gone.
-      }
+      entry.drain.begin();
     }
 
-    // 2. Wait for the decoder to emit its last chunk.
-    const DECODER_DRAIN_TIMEOUT_MS = 5_000;
+    // 2. Wait for the decoder to consume everything and emit 'end'. A close,
+    //    error or timeout is audio loss and must be reported explicitly.
+    const DECODER_DRAIN_TIMEOUT_MS = this.options.decoderDrainTimeoutMs ?? 5_000;
+    const drainErrors: string[] = [];
+
     await Promise.all(
       entries.map(async (entry) => {
-        await Promise.race([
-          entry.done,
-          new Promise<void>((resolve) => setTimeout(resolve, DECODER_DRAIN_TIMEOUT_MS)),
-        ]);
+        const outcome = await entry.drain.wait(DECODER_DRAIN_TIMEOUT_MS);
+        if (!outcome.ok) {
+          const message = `user ${entry.userId}: ${outcome.error ?? 'decoder did not drain'}`;
+          drainErrors.push(message);
+          console.error(`[VoiceWorker] Audio drain failed: ${message}`);
+        }
         if (!entry.decoder.readableEnded) {
           try { entry.decoder.destroy(); } catch { /* already gone */ }
         }
@@ -476,11 +483,14 @@ export class VoiceWorker {
     const closeResults = await Promise.allSettled(
       Array.from(this.sinks.values()).map((sink) => sink.close()),
     );
-    const writeErrors = closeResults
-      .filter((result): result is PromiseRejectedResult => result.status === 'rejected')
-      .map((result) =>
-        result.reason instanceof Error ? result.reason.message : String(result.reason),
-      );
+    const writeErrors = [
+      ...drainErrors,
+      ...closeResults
+        .filter((result): result is PromiseRejectedResult => result.status === 'rejected')
+        .map((result) =>
+          result.reason instanceof Error ? result.reason.message : String(result.reason),
+        ),
+    ];
 
     for (const message of writeErrors) {
       console.error(`[VoiceWorker] PCM flush failed: ${message}`);
