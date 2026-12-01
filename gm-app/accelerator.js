@@ -93,7 +93,11 @@
     '+': 'Plus',
   };
 
-  /** `event.code` -> canonical key name, used when `key` is ambiguous. */
+  /**
+   * `event.code` -> canonical key name, used when `key` is ambiguous.
+   * Numpad operators use Electron's own names (`numadd`, `numsub`, …) so the
+   * same string works in `globalShortcut.register`.
+   */
   const CODE_NAMES = {
     ArrowUp: 'Up',
     ArrowDown: 'Down',
@@ -109,10 +113,34 @@
     Insert: 'Insert',
     Delete: 'Delete',
     Backspace: 'Backspace',
-    NumpadAdd: 'Plus',
-    NumpadSubtract: 'num-',
+    NumpadAdd: 'numadd',
+    NumpadSubtract: 'numsub',
+    NumpadMultiply: 'nummult',
+    NumpadDivide: 'numdiv',
+    NumpadDecimal: 'numdec',
     Escape: 'CANCEL',
   };
+
+  /** Written token -> canonical numpad name (`ctrl+numadd`, `NUMDEC`, …). */
+  const NUMPAD_KEY_NAMES = new Map([
+    ['numdec', 'numdec'],
+    ['numadd', 'numadd'],
+    ['numsub', 'numsub'],
+    ['nummult', 'nummult'],
+    ['numdiv', 'numdiv'],
+  ]);
+
+  /**
+   * Resolve a `Numpad*` `event.code` without consulting `event.key`:
+   * with NumLock off the browser reports `End`/`ArrowUp`/`Delete` there, but
+   * the user pressing a numpad key still means the numpad. Returns null for a
+   * `Numpad*` code we do not model.
+   */
+  function keyFromNumpadCode(code) {
+    const match = /^Numpad([0-9])$/.exec(code);
+    if (match) return `num${match[1]}`;
+    return CODE_NAMES[code] || null;
+  }
 
   function isFunctionKey(name) {
     return typeof name === 'string' && /^F([1-9]|1[0-9]|2[0-4])$/.test(name);
@@ -124,6 +152,7 @@
     if (KEY_ALIASES.has(lower)) return KEY_ALIASES.get(lower);
     if (/^[a-z]$/i.test(token)) return token.toUpperCase();
     if (/^f([1-9]|1[0-9]|2[0-4])$/i.test(token)) return token.toUpperCase();
+    if (NUMPAD_KEY_NAMES.has(lower)) return NUMPAD_KEY_NAMES.get(lower);
     if (/^num[0-9]$/i.test(token)) return `num${token.slice(3)}`;
     if (/^[0-9]$/.test(token)) return token;
     return token;
@@ -136,6 +165,13 @@
   function keyFromEvent(key, code) {
     const hasKey = typeof key === 'string' && key.length > 0;
     const hasCode = typeof code === 'string' && code.length > 0;
+
+    // The physical numpad wins over `event.key`: with NumLock off the key is
+    // End/ArrowUp/Delete, but pressing the numpad must still capture num1/numdec.
+    if (hasCode && code.startsWith('Numpad')) {
+      const numpadName = keyFromNumpadCode(code);
+      if (numpadName) return numpadName;
+    }
 
     if (hasKey) {
       if (key === 'Dead' || key === 'Process' || key === 'Unidentified') return null;
@@ -181,7 +217,10 @@
     if (typeof key === 'string') {
       if (MODIFIER_KEYS.has(key.toLowerCase())) return null;
       if (key === 'Escape' || key === 'Esc') return 'CANCEL';
-      if (key === 'Backspace' || key === 'Delete' || key === 'Del') return '';
+      // With NumLock off the numpad reports Delete/Backspace/Insert as `key`;
+      // those still mean the numpad key, so the "disable" rule must not apply.
+      const onNumpad = typeof code === 'string' && code.startsWith('Numpad');
+      if (!onNumpad && (key === 'Backspace' || key === 'Delete' || key === 'Del')) return '';
     }
 
     const name = keyFromEvent(key, code);
@@ -254,6 +293,19 @@
     return parseAccelerator(value).ok;
   }
 
+  /** True for a canonical key name that belongs to the numeric keypad. */
+  function isNumpadKey(name) {
+    if (typeof name !== 'string') return false;
+    return /^num([0-9]|dec|add|sub|mult|div)$/i.test(name);
+  }
+
+  /** True when the final key of a written accelerator is on the numpad. */
+  function isNumpadAccelerator(value) {
+    if (typeof value !== 'string') return false;
+    const parts = value.trim().split('+');
+    return isNumpadKey(parts[parts.length - 1]);
+  }
+
   return {
     acceleratorFromEvent,
     parseAccelerator,
@@ -261,6 +313,8 @@
     isValidAccelerator,
     canonicalKeyName,
     isFunctionKey,
+    isNumpadKey,
+    isNumpadAccelerator,
     MODIFIER_ORDER,
   };
 });

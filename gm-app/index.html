@@ -123,7 +123,9 @@
         margin-bottom: 3px;
       }
       input[type="text"],
-      input[type="password"] {
+      input[type="password"],
+      input[type="number"],
+      select {
         width: 100%;
         padding: 6px 8px;
         border-radius: 6px;
@@ -135,7 +137,9 @@
         user-select: text;
       }
       input[type="text"]:focus,
-      input[type="password"]:focus {
+      input[type="password"]:focus,
+      input[type="number"]:focus,
+      select:focus {
         outline: none;
         border-color: var(--accent);
         box-shadow: 0 0 0 2px rgba(79, 156, 240, 0.18);
@@ -441,6 +445,36 @@
         <div class="row between" style="margin-top: 9px">
           <span class="empty" id="hotkeyHint">Alterações só valem ao salvar.</span>
           <button id="saveHotkeys" class="primary tiny" type="button">Salvar</button>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h2>HUD</h2>
+        <p class="note">
+          Janela separada, sempre no topo, que some sozinha depois do envio. O atalho
+          <b>Novo NPC</b> abre o campo de nome no HUD.
+        </p>
+        <div class="row between">
+          <label class="check">
+            <input id="hudEnabled" type="checkbox" />
+            <span>HUD ativo</span>
+          </label>
+          <span class="empty" id="hudHint">Corner do monitor principal.</span>
+        </div>
+        <div class="row" style="margin-top: 8px; align-items: flex-end">
+          <label class="field" style="flex: 1; margin: 0">
+            <span>Posição</span>
+            <select id="hudPosition">
+              <option value="bottom-right">inferior direito</option>
+              <option value="bottom-left">inferior esquerdo</option>
+              <option value="top-right">superior direito</option>
+              <option value="top-left">superior esquerdo</option>
+            </select>
+          </label>
+          <label class="field" style="flex: 0 0 132px; margin: 0">
+            <span>Visível por (s)</span>
+            <input id="hudSeconds" type="number" min="1" max="10" step="1" />
+          </label>
         </div>
       </section>
 

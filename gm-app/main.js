@@ -61,7 +61,20 @@ const DEFAULT_CONFIG = {
   activeSlot: 1,
   alwaysOnTop: true,
   hotkeys: { ...DEFAULT_HOTKEYS },
+  hud: { enabled: true, position: 'bottom-right', hideAfterMs: 3000 },
 };
+
+/**
+ * HUD (separate frameless window). `position` is a corner of the primary
+ * display's work area; `hideAfterMs` is how long it stays after an update.
+ */
+const HUD_DEFAULT = { enabled: true, position: 'bottom-right', hideAfterMs: 3000 };
+const HUD_POSITIONS = ['bottom-right', 'bottom-left', 'top-right', 'top-left'];
+const HUD_MARGIN = 24;
+const HUD_WIDTH = 420;
+const HUD_HEIGHT = 160;
+const HUD_MIN_HIDE_MS = 1000;
+const HUD_MAX_HIDE_MS = 10000;
 
 /** Palette used for auto-coloured NPCs. */
 const PALETTE = [
@@ -242,6 +255,25 @@ function normalizeHotkeys(raw) {
   return hotkeys;
 }
 
+/**
+ * HUD settings, defaulting anything missing or invalid. `hideAfterMs` is
+ * clamped to 1..10 s, which is also the range the config UI offers.
+ */
+function normalizeHud(raw) {
+  const source = raw && typeof raw === 'object' ? raw : {};
+  const enabled = typeof source.enabled === 'boolean' ? source.enabled : HUD_DEFAULT.enabled;
+  const position = HUD_POSITIONS.includes(source.position)
+    ? source.position
+    : HUD_DEFAULT.position;
+
+  const asNumber = typeof source.hideAfterMs === 'number' ? source.hideAfterMs : NaN;
+  const hideAfterMs = Number.isFinite(asNumber)
+    ? Math.min(HUD_MAX_HIDE_MS, Math.max(HUD_MIN_HIDE_MS, Math.round(asNumber)))
+    : HUD_DEFAULT.hideAfterMs;
+
+  return { enabled, position, hideAfterMs };
+}
+
 function normalizeConfig(raw) {
   const source = raw && typeof raw === 'object' ? raw : {};
   const slots = normalizeSlots(source.slots);
@@ -254,6 +286,7 @@ function normalizeConfig(raw) {
     activeSlot: Number.isInteger(activeSlot) ? activeSlot : 0,
     alwaysOnTop: typeof source.alwaysOnTop === 'boolean' ? source.alwaysOnTop : true,
     hotkeys: normalizeHotkeys(source.hotkeys),
+    hud: normalizeHud(source.hud),
   };
   if (!config.slots.some((s) => s.slot === config.activeSlot)) {
     config.activeSlot = config.slots[0] ? config.slots[0].slot : 0;
@@ -620,6 +653,199 @@ let tray = null;
 let iconImage = null;
 let quitting = false;
 
+// ---------------------------------------------------------------------------
+// HUD window state
+// ---------------------------------------------------------------------------
+
+let hud = null;
+let hudHideTimer = null;
+
+/** What the HUD is currently showing. Mirrored to the window over `hud:state`. */
+const hudView = {
+  label: '',
+  color: '',
+  status: { kind: 'idle', text: 'Pronto' },
+  mode: 'normal',
+};
+
+function labelColor(name) {
+  const slot = state.config.slots.find((s) => s.name === name);
+  return slot ? slot.color : '';
+}
+
+function hudSnapshot() {
+  return {
+    label: hudView.label,
+    color: hudView.color,
+    status: { ...hudView.status },
+    mode: hudView.mode,
+    slots: state.config.slots.map((s) => ({ slot: s.slot, name: s.name, color: s.color })),
+    activeSlot: state.config.activeSlot,
+  };
+}
+
+function sendHudState() {
+  if (!hud || hud.isDestroyed()) return;
+  hud.webContents.send('hud:state', hudSnapshot());
+}
+
+function updateHud(patch) {
+  if (patch && typeof patch === 'object') {
+    if (Object.prototype.hasOwnProperty.call(patch, 'label')) {
+      hudView.label = String(patch.label == null ? '' : patch.label).slice(0, MAX_NAME_LENGTH);
+    }
+    if (Object.prototype.hasOwnProperty.call(patch, 'color')) {
+      hudView.color = isHexColor(patch.color) ? String(patch.color).toUpperCase() : '';
+    }
+    if (patch.status && typeof patch.status === 'object') {
+      hudView.status = {
+        kind: patch.status.kind || 'idle',
+        text: String(patch.status.text || '').slice(0, MAX_STATUS_LENGTH),
+      };
+    }
+    if (patch.mode === 'npc' || patch.mode === 'normal') hudView.mode = patch.mode;
+  }
+  sendHudState();
+}
+
+function clearHudTimer() {
+  if (hudHideTimer) {
+    clearTimeout(hudHideTimer);
+    hudHideTimer = null;
+  }
+}
+
+/** Restart the auto-hide countdown; suspended while the NPC input is open. */
+function scheduleHudHide() {
+  clearHudTimer();
+  if (!state.config.hud.enabled) return;
+  if (hudView.mode === 'npc') return;
+  const delay = state.config.hud.hideAfterMs;
+  hudHideTimer = setTimeout(() => {
+    hudHideTimer = null;
+    hideHud();
+  }, delay);
+  if (typeof hudHideTimer.unref === 'function') hudHideTimer.unref();
+}
+
+function hideHud(force) {
+  clearHudTimer();
+  if (!force && hudView.mode === 'npc') return;
+  if (hud && !hud.isDestroyed()) hud.hide();
+}
+
+/** Bounds for the configured corner of the primary display's work area. */
+function hudBounds() {
+  const { screen } = electron;
+  const area = screen.getPrimaryDisplay().workArea;
+  const position = state.config.hud.position;
+  const x = position.endsWith('left')
+    ? area.x + HUD_MARGIN
+    : area.x + area.width - HUD_WIDTH - HUD_MARGIN;
+  const y = position.startsWith('top')
+    ? area.y + HUD_MARGIN
+    : area.y + area.height - HUD_HEIGHT - HUD_MARGIN;
+  return { x: Math.round(x), y: Math.round(y), width: HUD_WIDTH, height: HUD_HEIGHT };
+}
+
+function createHudWindow() {
+  if (hud && !hud.isDestroyed()) return hud;
+  const { BrowserWindow } = electron;
+  const bounds = hudBounds();
+  hud = new BrowserWindow({
+    width: bounds.width,
+    height: bounds.height,
+    x: bounds.x,
+    y: bounds.y,
+    show: false,
+    frame: false,
+    transparent: true,
+    backgroundColor: '#00000000',
+    alwaysOnTop: true,
+    skipTaskbar: true,
+    resizable: false,
+    movable: true,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    hasShadow: false,
+    focusable: true,
+    title: 'OpenRecapper HUD',
+    icon: iconImage || undefined,
+    webPreferences: {
+      preload: path.join(__dirname, 'hud-preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      spellcheck: false,
+      webviewTag: false,
+      devTools: false,
+    },
+  });
+  // Above fullscreen games where the platform allows it.
+  hud.setAlwaysOnTop(true, 'screen-saver');
+  hud.setMenuBarVisibility(false);
+  hud.loadFile(path.join(__dirname, 'hud.html'));
+  hud.webContents.on('did-finish-load', () => sendHudState());
+  hud.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  hud.webContents.on('will-navigate', (event) => event.preventDefault());
+  hud.webContents.on('will-attach-webview', (event) => event.preventDefault());
+  hud.on('close', (event) => {
+    event.preventDefault();
+    hideHud(true);
+  });
+  hud.on('closed', () => {
+    hud = null;
+  });
+  return hud;
+}
+
+/**
+ * Update the HUD and show it without stealing focus from Discord/VTT.
+ * No-op when the HUD is disabled in config.
+ */
+function showHud(patch) {
+  if (!state.config.hud.enabled) return;
+  createHudWindow();
+  updateHud(patch);
+  if (hud.isVisible() === false) hud.showInactive();
+  scheduleHudHide();
+}
+
+/** Open the HUD in NPC mode: visible and focused so the input takes typing. */
+function openNpcHud() {
+  createHudWindow();
+  clearHudTimer();
+  updateHud({
+    mode: 'npc',
+    status: { kind: 'idle', text: 'Digite o nome do NPC' },
+  });
+  hud.setBounds(hudBounds());
+  hud.show();
+  hud.focus();
+}
+
+function closeNpcHud() {
+  if (hudView.mode !== 'npc') return;
+  updateHud({ mode: 'normal', status: { kind: 'idle', text: 'Cancelado' } });
+  if (hud && !hud.isDestroyed() && hud.isVisible()) scheduleHudHide();
+}
+
+function setHudEnabled(enabled) {
+  state.config.hud.enabled = Boolean(enabled);
+  if (!state.config.hud.enabled) {
+    hideHud(true);
+  } else if (hud && !hud.isDestroyed()) {
+    hud.setBounds(hudBounds());
+  }
+  saveConfig(state.config).catch((err) =>
+    setStatus('error', `Não foi possível salvar: ${err.message}`),
+  );
+  refreshTray();
+  broadcast();
+  setStatus('idle', state.config.hud.enabled ? 'HUD ativado' : 'HUD desativado');
+}
+
 function setStatus(kind, message) {
   state.status = {
     kind,
@@ -640,6 +866,7 @@ function snapshot() {
     activeSlot: config.activeSlot,
     alwaysOnTop: config.alwaysOnTop,
     hotkeys: { ...config.hotkeys },
+    hud: { ...config.hud },
     lastLabel: state.lastLabel,
     status: { ...state.status },
     shortcutErrors: state.shortcutErrors.slice(),
@@ -720,16 +947,34 @@ function makePayload({ cmd, name, color, at }) {
 /**
  * Deliver one command. Keeps the payload (same `at`, same `id`) when delivery
  * fails so Ctrl+Alt+R can resend it verbatim.
+ *
+ * The HUD is updated optimistically before the network call: it shows the
+ * label the GM pressed with "enviando…", then "enviado" or "erro: <motivo>".
  */
 async function deliver(command) {
   const { webhookUrl, secret } = state.config;
+  const color = labelColor(command.payload ? command.payload.name : '');
+  showHud({
+    label: command.label,
+    color,
+    status: { kind: 'pending', text: 'enviando…' },
+  });
+
+  /** Keep the HUD and the main window in sync on a failed delivery. */
+  function hudError(reason) {
+    updateHud({ status: { kind: 'error', text: `erro: ${reason}` } });
+    scheduleHudHide();
+  }
+
   if (!webhookUrl || !secret) {
     setStatus('error', 'Não configurado: informe webhook e secret na janela');
+    hudError('não configurado');
     return { ok: false, message: 'não configurado' };
   }
   const { url, ok, message } = validateWebhookUrl(webhookUrl);
   if (!ok) {
     setStatus('error', message);
+    hudError(message);
     return { ok: false, message };
   }
 
@@ -738,6 +983,7 @@ async function deliver(command) {
     wire = encodeCommand(command.payload, secret);
   } catch (err) {
     setStatus('error', err.message);
+    hudError(err.message);
     return { ok: false, message: err.message };
   }
 
@@ -748,11 +994,14 @@ async function deliver(command) {
   } catch (err) {
     state.pending = command;
     setStatus('error', `Falha ao enviar “${command.label}”: ${err.message} — Ctrl+Alt+R reenvia`);
+    hudError(err.message);
     return { ok: false, message: err.message };
   }
   state.pending = null;
   state.lastLabel = command.label;
   setStatus('ok', `Enviado: ${command.label}`);
+  updateHud({ status: { kind: 'ok', text: 'enviado' } });
+  scheduleHudHide();
   return { ok: true };
 }
 
@@ -859,6 +1108,25 @@ function buildTrayMenu() {
   const items = [
     { label: 'Mostrar janela', click: () => showWindow() },
     { label: 'Esconder janela', click: () => win && win.hide() },
+    {
+      label: 'Mostrar HUD',
+      click: () => {
+        showHud({
+          label: state.lastLabel,
+          color: labelColor(state.lastLabel),
+          status: { kind: 'idle', text: state.lastLabel ? 'rótulo atual' : 'HUD pronto' },
+        });
+      },
+      enabled: Boolean(state.config.hud.enabled),
+    },
+    {
+      label: 'HUD ativo',
+      type: 'checkbox',
+      checked: Boolean(state.config.hud.enabled),
+      click: (item) => {
+        setHudEnabled(item.checked);
+      },
+    },
     { type: 'separator' },
     {
       label: `Modo DM  (${hotkeys.dm})`,
@@ -958,6 +1226,11 @@ function registerShortcuts() {
   }
 
   register(hotkeys.npc, 'novo NPC', () => {
+    if (state.config.hud.enabled) {
+      openNpcHud();
+      return;
+    }
+    // HUD off: keep the original in-window prompt.
     showWindow();
     if (win && !win.isDestroyed()) win.webContents.send('npc-prompt');
   });
@@ -1033,6 +1306,13 @@ function handleSaveConfig(draft) {
   if (typeof input.alwaysOnTop === 'boolean') {
     next.alwaysOnTop = input.alwaysOnTop;
   }
+  if (input.hud && typeof input.hud === 'object' && !Array.isArray(input.hud)) {
+    const merged = { ...next.hud };
+    if (typeof input.hud.enabled === 'boolean') merged.enabled = input.hud.enabled;
+    if (typeof input.hud.position === 'string') merged.position = input.hud.position;
+    if (input.hud.hideAfterMs != null) merged.hideAfterMs = input.hud.hideAfterMs;
+    next.hud = normalizeHud(merged);
+  }
 
   const shortcuts = validateShortcutSet(next.slots, next.hotkeys);
   if (!shortcuts.ok) return { ok: false, message: shortcuts.message };
@@ -1043,6 +1323,11 @@ function handleSaveConfig(draft) {
 
   state.config = next;
   applyAlwaysOnTop(next.alwaysOnTop);
+  if (!next.hud.enabled) {
+    hideHud(true);
+  } else if (hud && !hud.isDestroyed()) {
+    hud.setBounds(hudBounds());
+  }
   registerShortcuts();
   refreshTray();
 
@@ -1129,6 +1414,25 @@ function registerIpc() {
     if (win && !win.isDestroyed()) win.hide();
     return { ok: true };
   });
+
+  // HUD → main. These are one-way (`send`) because the HUD only reports
+  // intent; results arrive through `hud:state`.
+  ipcMain.on('hud:npc-submit', (_event, name) => {
+    if (hudView.mode !== 'npc') return;
+    // Back to normal mode first so the auto-hide countdown can restart;
+    // createNpc() then drives the HUD with "enviando…"/"enviado".
+    updateHud({ mode: 'normal' });
+    createNpc(name);
+  });
+
+  ipcMain.on('hud:npc-cancel', () => {
+    closeNpcHud();
+    hideHud(true);
+  });
+
+  ipcMain.on('hud:close', () => {
+    hideHud(true);
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -1200,10 +1504,13 @@ module.exports = {
   normalizeConfig,
   normalizeSlots,
   normalizeHotkeys,
+  normalizeHud,
   normalizeAccelerator,
   acceleratorKey,
   validateShortcutSet,
   defaultAccelerator,
+  HUD_DEFAULT,
+  HUD_POSITIONS,
   parsePairCode,
   applyPairCode,
   resetShortcuts,

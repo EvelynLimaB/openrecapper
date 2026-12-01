@@ -10,6 +10,7 @@ const assert = require('node:assert');
 
 const {
   acceleratorFromEvent,
+  parseAccelerator,
   normalizeAccelerator,
   isValidAccelerator,
 } = require('./accelerator.js');
@@ -131,6 +132,68 @@ test('15. Delete com modificador ainda desativa', () => {
 test('16. normalizeAccelerator devolve o original quando inválido', () => {
   assert.strictEqual(normalizeAccelerator('  Hyper+1  '), 'Hyper+1');
   assert.strictEqual(normalizeAccelerator(''), '');
+});
+
+console.log('\nnumpad');
+
+test('17. NumpadAdd com Ctrl vira numadd', () => {
+  assert.strictEqual(
+    acceleratorFromEvent(event({ key: '+', code: 'NumpadAdd', ctrlKey: true })),
+    'Control+numadd',
+  );
+});
+
+test('18. NumpadSubtract com Ctrl vira numsub', () => {
+  assert.strictEqual(
+    acceleratorFromEvent(event({ key: '-', code: 'NumpadSubtract', ctrlKey: true })),
+    'Control+numsub',
+  );
+});
+
+test('19. NumpadDecimal vira numdec (com e sem NumLock)', () => {
+  assert.strictEqual(
+    acceleratorFromEvent(event({ key: 'Delete', code: 'NumpadDecimal', ctrlKey: true })),
+    'Control+numdec',
+  );
+  assert.strictEqual(
+    acceleratorFromEvent(event({ key: '.', code: 'NumpadDecimal', ctrlKey: true })),
+    'Control+numdec',
+  );
+});
+
+test('20. Numpad1 com key End vira num1', () => {
+  assert.strictEqual(
+    acceleratorFromEvent(event({ key: 'End', code: 'Numpad1', ctrlKey: true })),
+    'Control+num1',
+  );
+});
+
+test('21. Numpad8 com key ArrowUp e Alt vira num8', () => {
+  assert.strictEqual(
+    acceleratorFromEvent(event({ key: 'ArrowUp', code: 'Numpad8', altKey: true })),
+    'Alt+num8',
+  );
+});
+
+test('22. parseAccelerator aceita e canonicaliza numpad', () => {
+  assert.strictEqual(parseAccelerator('ctrl+numadd').accelerator, 'Control+numadd');
+  assert.strictEqual(normalizeAccelerator('CTRL+NUMDEC'), 'Control+numdec');
+  assert.strictEqual(normalizeAccelerator('alt+nummult'), 'Alt+nummult');
+  assert.strictEqual(normalizeAccelerator('shift+ctrl+numdiv'), 'Control+Shift+numdiv');
+});
+
+test('23. NumLock ligado: Numpad1 nao vira Control+1', () => {
+  assert.strictEqual(
+    acceleratorFromEvent(event({ key: '1', code: 'Numpad1', ctrlKey: true })),
+    'Control+num1',
+  );
+});
+
+test('24. NumpadEnter continua Enter', () => {
+  assert.strictEqual(
+    acceleratorFromEvent(event({ key: 'Enter', code: 'NumpadEnter', ctrlKey: true })),
+    'Control+Enter',
+  );
 });
 
 if (failures.length > 0) {

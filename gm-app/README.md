@@ -78,6 +78,29 @@ Também há o checkbox **Sempre no topo**, editável direto (salva na hora).
 Os atalhos são registrados para os slots que existem: um slot 1 e 5 gera
 `Ctrl+Alt+1` e `Ctrl+Alt+5`, sem sequestrar `Ctrl+Alt+2..4` de outros apps.
 
+## HUD
+
+Uma janela separada (420×160, sem moldura, translúcida, sempre no topo) mostra
+durante a mesa o rótulo atual com a cor do slot, o status do último envio
+(`enviando…`, `enviado`, `erro: …`) e a faixa dos slots.
+
+- Abra com **Mostrar HUD** na bandeja, ou com qualquer atalho de slot.
+- Usa `showInactive()`: não rouba o foco do Discord/VTT.
+- Some sozinha depois de `hud.hideAfterMs` (padrão 3 s); cada atualização
+  reinicia o contador.
+- `Ctrl+Alt+N` abre o campo de NPC **no HUD**: **Enter** cria (`add` + `as`) e já
+  seleciona, **Esc** cancela. Enquanto o campo está aberto o auto-hide para.
+- Posição (`bottom-right`, `bottom-left`, `top-right`, `top-left`), tempo (1–10 s)
+  e liga/desliga ficam na seção **HUD** da janela e no item **HUD ativo** da
+  bandeja. Com o HUD desligado os atalhos continuam funcionando igual.
+
+## Teclado numérico
+
+`Ctrl+Alt+num1..num9`, `numdec`, `numadd`, `numsub`, `nummult` e `numdiv` são
+atalhos distintos dos dígitos da linha de cima. **Mantenha o NumLock ligado**:
+com ele desligado o Windows entrega `End`/`Seta`/`Delete` em vez do número, e a
+combinação pode não chegar ao registro global.
+
 ## Atalhos
 
 | Atalho          | Ação                                                                    |
@@ -97,6 +120,11 @@ node test-sign.js          # 6 asserções do assinador
 node --check main.js
 node --check preload.js
 node --check renderer.js
+node --check hud-renderer.js
+node --check hud-preload.js
+node test-accelerator.js   # captura, incluindo numpad
+node test-app-logic.js     # /pair, atalhos, migração de config (HUD)
+node test-sign.js
 npx electron --version     # smoke test sem abrir a janela
 ```
 
@@ -119,6 +147,9 @@ gm-app/
   main.js         janela, bandeja, globalShortcut, config, envio, assinador
   preload.js      contextBridge (window.gm)
   index.html      UI + CSS
+  hud.html        HUD (janela separada, sem moldura)
+  hud-renderer.js lógica do HUD (sem Node)
+  hud-preload.js  bridge mínimo do HUD (window.hud)
   renderer.js     lógica da UI (sem Node)
   test-sign.js    6 asserções do assinador
 ```

@@ -39,6 +39,10 @@ const els = {
   alwaysOnTop: document.getElementById('alwaysOnTop'),
   saveConfig: document.getElementById('saveConfig'),
   configMsg: document.getElementById('configMsg'),
+  hudEnabled: document.getElementById('hudEnabled'),
+  hudPosition: document.getElementById('hudPosition'),
+  hudSeconds: document.getElementById('hudSeconds'),
+  hudHint: document.getElementById('hudHint'),
   hotkeyDm: document.getElementById('hotkeyDm'),
   hotkeyNpc: document.getElementById('hotkeyNpc'),
   hotkeyResend: document.getElementById('hotkeyResend'),
@@ -282,11 +286,16 @@ function createShortcutControl({ id, label, value, onCommit }) {
     paint() {
       if (capture && capture.control === control) return;
       root.classList.remove('capturing');
-      kbd.textContent = control.value || '—';
+      kbd.textContent = control.value || '-';
       kbd.classList.toggle('empty', !control.value);
       kbd.title = control.value || 'Atalho desativado';
       status.textContent = '';
       status.classList.remove('error');
+      // Numpad keys only reach the accelerator with NumLock on; say so inline
+      // (status line of the shortcut, never a modal).
+      if (control.value && Accelerator.isNumpadAccelerator(control.value)) {
+        status.textContent = 'Teclado numérico: mantenha NumLock ligado.';
+      }
       button.disabled = false;
       button.textContent = 'Alterar';
     },
@@ -365,6 +374,20 @@ function renderConfig() {
   if (document.activeElement !== els.alwaysOnTop) {
     els.alwaysOnTop.checked = Boolean(state.alwaysOnTop);
   }
+
+  const hud = state.hud || { enabled: true, position: 'bottom-right', hideAfterMs: 3000 };
+  if (document.activeElement !== els.hudEnabled) {
+    els.hudEnabled.checked = Boolean(hud.enabled);
+  }
+  if (document.activeElement !== els.hudPosition) {
+    els.hudPosition.value = hud.position || 'bottom-right';
+  }
+  if (document.activeElement !== els.hudSeconds) {
+    els.hudSeconds.value = String(Math.round((hud.hideAfterMs || 3000) / 1000));
+  }
+  els.hudHint.textContent = hud.enabled
+    ? 'Canto do monitor principal.'
+    : 'Desativado: os atalhos continuam funcionando.';
 
   ensureHotkeyControls();
   for (const name of HOTKEY_NAMES) {
@@ -529,6 +552,12 @@ async function persist(draft, okMessage, syncShortcuts) {
   } finally {
     busy = false;
   }
+}
+
+/** Persist a HUD change on top of the current HUD settings. */
+function persistHud(patch) {
+  const base = (state && state.hud) || { enabled: true, position: 'bottom-right', hideAfterMs: 3000 };
+  return persist({ hud: { ...base, ...patch } }, 'HUD atualizado');
 }
 
 async function saveSettings() {
@@ -734,6 +763,17 @@ function wire() {
   });
   els.alwaysOnTop.addEventListener('change', () => {
     persist({ alwaysOnTop: els.alwaysOnTop.checked }, 'Preferência salva');
+  });
+  els.hudEnabled.addEventListener('change', () => {
+    persistHud({ enabled: els.hudEnabled.checked });
+  });
+  els.hudPosition.addEventListener('change', () => {
+    persistHud({ position: els.hudPosition.value });
+  });
+  els.hudSeconds.addEventListener('change', () => {
+    const seconds = Math.min(10, Math.max(1, Number.parseInt(els.hudSeconds.value, 10) || 3));
+    els.hudSeconds.value = String(seconds);
+    persistHud({ hideAfterMs: seconds * 1000 });
   });
   els.addSlot.addEventListener('click', addSlot);
   els.npcCard.addEventListener('submit', submitNpc);

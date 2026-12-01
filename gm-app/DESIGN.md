@@ -61,6 +61,10 @@ Já implementado em `accelerator.js` + `renderer.js`:
   com `preventDefault()`;
 - `Esc` cancela; `Backspace`/`Delete` desativa (mostra `—`);
 - um modificador sozinho continua capturando; `F1`..`F24` valem sozinhos;
+- `NumpadAdd`/`NumpadSubtract`/`NumpadMultiply`/`NumpadDivide`/`NumpadDecimal`
+  viram `numadd`/`numsub`/`nummult`/`numdiv`/`numdec`, e um `code` `Numpad*`
+  vence o `key` (com NumLock desligado o `key` vem `End`/`Seta`/`Delete`);
+  **mantenha o NumLock ligado** para o registro global da combinação;
 - `code` resolve teclas ambíguas (`Digit1` → `1`, `Numpad1` → `num1`);
 - duplicata é recusada na hora, contra **slots + dm + npc + resend**;
 - o valor fica **em memória** e só é gravado ao clicar **Salvar**;
@@ -156,7 +160,7 @@ prometer confirmação.
 | --- | --- | --- |
 | 0 | Janela única, atalhos globais, webhook assinado, `/pair`, roster | **existe** |
 | 1 | `accelerator.js` compartilhado + captura estilo jogo + Salvar explícito | **existe** |
-| 2 | HUD separado, frameless, always-on-top, fade em 3 s, faixa de slots | falta |
+| 2 | HUD separado, frameless, always-on-top, fade em 3 s, faixa de slots | **feito** |
 | 3 | Configuração em abas, NPC no HUD | falta |
 | 4 | Cenas (páginas de 9, PageUp/PageDown), bandeja com modo e pausa | falta |
 | 5 | Instalador electron-builder, export/import de config | falta |

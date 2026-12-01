@@ -233,6 +233,57 @@ test('8b. applyPairCode mantém webhook quando vem null', () => {
   assert.strictEqual(validateShortcutSet(next.slots, next.hotkeys).ok, true);
 });
 
+console.log('\nhud config');
+
+// Extra: a legacy config (v1, no hud) gains the HUD defaults.
+test('8c. migra config antiga com hud padrao', () => {
+  const legacy = {
+    webhookUrl: WEBHOOK,
+    secret: 'legacy-secret',
+    slots: [{ slot: 1, name: 'Kasane', color: '#3498DB' }],
+  };
+  const config = normalizeConfig(legacy);
+  assert.deepStrictEqual(config.hud, {
+    enabled: true,
+    position: 'bottom-right',
+    hideAfterMs: 3000,
+  });
+});
+
+// Extra: a valid hud block is preserved untouched.
+test('8d. normalizeConfig preserva hud valido', () => {
+  const config = normalizeConfig({
+    slots: [{ slot: 1, name: 'Kasane', color: '#3498DB' }],
+    hud: { enabled: false, position: 'top-left', hideAfterMs: 5000 },
+  });
+  assert.deepStrictEqual(config.hud, {
+    enabled: false,
+    position: 'top-left',
+    hideAfterMs: 5000,
+  });
+});
+
+// Extra: invalid hud values fall back to defaults / are clamped.
+test('8e. normalizeConfig corrige hud invalido', () => {
+  const config = normalizeConfig({
+    slots: [{ slot: 1, name: 'Kasane', color: '#3498DB' }],
+    hud: { enabled: 'yes', position: 'middle', hideAfterMs: 999999 },
+  });
+  assert.strictEqual(config.hud.enabled, true);
+  assert.strictEqual(config.hud.position, 'bottom-right');
+  assert.strictEqual(config.hud.hideAfterMs, 10000);
+
+  const tooSmall = normalizeConfig({ hud: { hideAfterMs: 0 } });
+  assert.strictEqual(tooSmall.hud.hideAfterMs, 1000);
+
+  const notAnObject = normalizeConfig({ hud: 'nope' });
+  assert.deepStrictEqual(notAnObject.hud, {
+    enabled: true,
+    position: 'bottom-right',
+    hideAfterMs: 3000,
+  });
+});
+
 if (failures.length > 0) {
   console.error(`\n${failures.length} falha(s) de ${passed + failures.length} asserções.`);
   process.exitCode = 1;
