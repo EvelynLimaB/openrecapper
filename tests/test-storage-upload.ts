@@ -1,4 +1,5 @@
-﻿import * as crypto from 'crypto';
+﻿import { execFileSync } from 'child_process';
+import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -91,6 +92,42 @@ function makeFakeClient(): FakeClient {
   };
 
   return { client: client as never, objects, puts, deletes, state };
+}
+
+function toWslPath(absolute: string): string {
+  const resolved = path.resolve(absolute);
+  const drive = resolved[0].toLowerCase();
+  return `/mnt/${drive}/${resolved.slice(3).replace(/\\/g, '/')}`;
+}
+
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+/**
+ * Creates a symlink. On Windows, unprivileged file symlinks are denied by the
+ * OS policy; WSL (running as root) can create a real NTFS symlink, and the
+ * upload itself still runs as the normal user. This only creates the fixture.
+ */
+function createSymlink(target: string, link: string, kind: 'file' | 'dir'): boolean {
+  try {
+    fs.symlinkSync(target, link, kind);
+    return true;
+  } catch {
+    // Fall through to the WSL helper on Windows.
+  }
+
+  if (process.platform !== 'win32') return false;
+
+  try {
+    const command = `ln -s ${shellQuote(toWslPath(target))} ${shellQuote(toWslPath(link))}`;
+    execFileSync('wsl', ['-d', 'Ubuntu-24.04', '--', 'bash', '-lc', command], {
+      stdio: 'ignore',
+    });
+    return fs.lstatSync(link).isSymbolicLink();
+  } catch {
+    return false;
+  }
 }
 
 function readManifest(sessionDir: string) {
@@ -282,12 +319,9 @@ async function main(): Promise<void> {
     fs.writeFileSync(outside, Buffer.alloc(64));
     const linkPath = path.join(linkSeeded.sessionDir, 'segments', linkGeneration, 'evil.wav');
 
-    let symlinkCreated = false;
-    try {
-      fs.symlinkSync(outside, linkPath, 'file');
-      symlinkCreated = true;
-    } catch {
-      console.log('   (symlink final-component test skipped: no privilege on this host)');
+    const symlinkCreated = createSymlink(outside, linkPath, 'file');
+    if (!symlinkCreated) {
+      console.log('   (symlink final-component test skipped: link creation unavailable)');
     }
 
     if (symlinkCreated) {
@@ -316,12 +350,9 @@ async function main(): Promise<void> {
     fs.writeFileSync(path.join(outsideDir, 'evil.wav'), Buffer.alloc(64));
     const linkDirPath = path.join(dirSeeded.sessionDir, 'segments', dirGeneration, 'linkdir');
 
-    let dirLinkCreated = false;
-    try {
-      fs.symlinkSync(outsideDir, linkDirPath, 'dir');
-      dirLinkCreated = true;
-    } catch {
-      console.log('   (symlink intermediate-component test skipped: no privilege on this host)');
+    const dirLinkCreated = createSymlink(outsideDir, linkDirPath, 'dir');
+    if (!dirLinkCreated) {
+      console.log('   (symlink intermediate-component test skipped: link creation unavailable)');
     }
 
     if (dirLinkCreated) {
