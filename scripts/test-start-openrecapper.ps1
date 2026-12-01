@@ -43,6 +43,12 @@ if (-not (Test-Path -LiteralPath $FakeScript)) {
     exit 2
 }
 
+$fakeTaskkill = Join-Path $PSScriptRoot 'fixtures\fake-taskkill.js'
+if (-not (Test-Path -LiteralPath $fakeTaskkill)) {
+    Write-Host "fake taskkill not found: $fakeTaskkill" -ForegroundColor Red
+    exit 2
+}
+
 function Assert-True {
     param([bool]$Condition, [string]$Message)
     if (-not $Condition) { throw "ASSERT FAILED: $Message" }
@@ -82,7 +88,8 @@ function Invoke-Case {
         [hashtable]$Params,
         [int]$ExpectedExit,
         [int]$SeedLogBytes = 0,
-        [int]$HarnessTimeoutMs = 120000
+        [int]$HarnessTimeoutMs = 120000,
+        [string]$TaskkillMarker = ''
     )
 
     $dir = New-CaseDir
@@ -99,6 +106,10 @@ function Invoke-Case {
 
     $env:OCR_FAKE_STATE = $statePath
     $env:OCR_FAKE_LOG = $callLog
+    $env:OCR_TASKKILL_MARKER = $TaskkillMarker
+    if ($TaskkillMarker) {
+        Set-Content -LiteralPath $TaskkillMarker -Value '' -Encoding ASCII
+    }
 
     $effective = @{
         PodmanExe = $nodeExe
@@ -180,6 +191,18 @@ function Invoke-Test {
     } finally {
         Remove-Item Env:\OCR_FAKE_STATE -ErrorAction SilentlyContinue
         Remove-Item Env:\OCR_FAKE_LOG -ErrorAction SilentlyContinue
+        Remove-Item Env:\OCR_TASKKILL_MARKER -ErrorAction SilentlyContinue
+    }
+}
+
+function Stop-LeftoverPids {
+    param([int[]]$Pids)
+    foreach ($processId in $Pids) {
+        if (-not $processId) { continue }
+        $process = Get-Process -Id $processId -ErrorAction SilentlyContinue
+        if ($process) {
+            try { $process.Kill() } catch { }
+        }
     }
 }
 
@@ -294,7 +317,7 @@ Invoke-Test -Name 'exits 5 on an individual inspect timeout' -Body {
 
     try {
         Assert-LogLine -Log $case.Log -Message 'ERRO: podman inspect excedeu 1s.'
-        Assert-True ($case.Elapsed -le 15) "individual timeout did not bound the call: $($case.Elapsed)s"
+        Assert-True ($case.Elapsed -le 8) "individual timeout did not bound the call: $($case.Elapsed)s"
     } finally {
         Remove-Item -LiteralPath $case.Dir -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -316,7 +339,7 @@ Invoke-Test -Name 'exits 6 when the total budget is exhausted' -Body {
 
     try {
         Assert-LogLine -Log $case.Log -Message 'ERRO: prazo total de execução esgotado (6 s).'
-        Assert-True ($case.Elapsed -le 12) "total budget not enforced: $($case.Elapsed)s"
+        Assert-True ($case.Elapsed -le 9) "total budget not enforced: $($case.Elapsed)s"
     } finally {
         Remove-Item -LiteralPath $case.Dir -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -404,7 +427,131 @@ Invoke-Test -Name 'kills descendant processes on timeout' -Body {
     }
 }
 
-# --- 10. Quoting helper unit tests ---------------------------------------
+# --- 10. Child holds stdout open ------------------------------------------
+Invoke-Test -Name 'bounds pipe draining when a child holds stdout' -Body {
+    $case = Invoke-Case -Name 'hold-stdout' -ExpectedExit 0 -HarnessTimeoutMs 40000 -Params @{
+        ReadyTimeoutSeconds = 8
+        ProbeTimeoutSeconds = 2
+        TotalBudgetSeconds = 12
+    } -State @{
+        infoOk = $true
+        containerExists = $true
+        containerRunning = $true
+        health = 'healthy'
+        holdStdio = 'stdout'
+    }
+
+    $heldPid = 0
+    try {
+        Assert-LogLine -Log $case.Log -Message 'OpenRecapper está ativo (health=healthy).'
+        Assert-True ($case.Elapsed -le 15) "pipe draining exceeded the budget: $($case.Elapsed)s"
+        $heldPath = Join-Path $case.Dir 'held.pid'
+        if (Test-Path -LiteralPath $heldPath) {
+            $heldPid = [int](Get-Content -LiteralPath $heldPath -Raw)
+        }
+    } finally {
+        Stop-LeftoverPids -Pids @($heldPid)
+        Remove-Item -LiteralPath $case.Dir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# --- 11. Child holds stderr open ------------------------------------------
+Invoke-Test -Name 'bounds pipe draining when a child holds stderr' -Body {
+    $case = Invoke-Case -Name 'hold-stderr' -ExpectedExit 0 -HarnessTimeoutMs 40000 -Params @{
+        ReadyTimeoutSeconds = 8
+        ProbeTimeoutSeconds = 2
+        TotalBudgetSeconds = 12
+    } -State @{
+        infoOk = $true
+        containerExists = $true
+        containerRunning = $true
+        health = 'healthy'
+        holdStdio = 'stderr'
+    }
+
+    $heldPid = 0
+    try {
+        Assert-LogLine -Log $case.Log -Message 'OpenRecapper está ativo (health=healthy).'
+        Assert-True ($case.Elapsed -le 15) "pipe draining exceeded the budget: $($case.Elapsed)s"
+        $heldPath = Join-Path $case.Dir 'held.pid'
+        if (Test-Path -LiteralPath $heldPath) {
+            $heldPid = [int](Get-Content -LiteralPath $heldPath -Raw)
+        }
+    } finally {
+        Stop-LeftoverPids -Pids @($heldPid)
+        Remove-Item -LiteralPath $case.Dir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# --- 12. Slow taskkill: tree cannot be confirmed inside the budget ---------
+Invoke-Test -Name 'fails when taskkill cannot confirm termination in budget' -Body {
+    $marker = Join-Path ([System.IO.Path]::GetTempPath()) ('ocr-taskkill-' + [guid]::NewGuid().ToString('n') + '.log')
+
+    $case = Invoke-Case -Name 'slow-taskkill' -ExpectedExit 5 -HarnessTimeoutMs 30000 -TaskkillMarker $marker -Params @{
+        ReadyTimeoutSeconds = 3
+        ProbeTimeoutSeconds = 1
+        TotalBudgetSeconds = 4
+        TaskkillExe = $nodeExe
+        TaskkillArgPrefix = @($fakeTaskkill)
+    } -State @{
+        infoOk = $true
+        containerExists = $true
+        containerRunning = $true
+        inspectDelayMs = 60000
+    }
+
+    try {
+        Assert-True ($case.Elapsed -le 8) "slow taskkill exceeded the budget: $($case.Elapsed)s"
+        Assert-True (Test-Path -LiteralPath $marker) 'fake taskkill never ran'
+        Assert-True ((Get-Content -LiteralPath $marker | Measure-Object).Count -ge 1) 'fake taskkill marker empty'
+        Assert-True ($case.Log -match 'não foi possível confirmar o encerramento da árvore do processo') `
+            'unconfirmed termination was not reported'
+    } finally {
+        $pids = @()
+        foreach ($call in $case.Calls) { $pids += [int]$call.pid }
+        if (Test-Path -LiteralPath $marker) {
+            foreach ($line in (Get-Content -LiteralPath $marker)) {
+                if ($line.Trim() -match '^\d+$') { $pids += [int]$line.Trim() }
+            }
+        }
+        Stop-LeftoverPids -Pids $pids
+        Remove-Item -LiteralPath $marker -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $case.Dir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# --- 13. Budget expires before the health check ---------------------------
+Invoke-Test -Name 'does not call health after the deadline' -Body {
+    $case = Invoke-Case -Name 'budget-health' -ExpectedExit 6 -HarnessTimeoutMs 30000 -Params @{
+        ReadyTimeoutSeconds = 30
+        ProbeTimeoutSeconds = 5
+        TotalBudgetSeconds = 6
+        MachineStartTimeoutSeconds = 10
+    } -State @{
+        infoOk = $true
+        containerExists = $true
+        containerRunning = $false
+        containerStartEffect = $true
+        inspectDelayMs = 3000
+        startDelayMs = 3000
+    }
+
+    try {
+        Assert-True ($case.Elapsed -le 9) "budget exceeded: $($case.Elapsed)s"
+        $healthCalls = @($case.Calls | Where-Object { ($_.argv -join ' ') -match 'State\.Health' })
+        Assert-True ($healthCalls.Count -eq 0) 'health check ran after the deadline'
+
+        $timestamps = @($case.Calls | ForEach-Object { [int64]$_.ts })
+        if ($timestamps.Count -gt 1) {
+            $span = ($timestamps | Measure-Object -Maximum).Maximum - ($timestamps | Measure-Object -Minimum).Minimum
+            Assert-True ($span -le 8000) "external calls span ${span}ms, beyond budget + tolerance"
+        }
+    } finally {
+        Remove-Item -LiteralPath $case.Dir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# --- 14. Quoting helper unit tests ---------------------------------------
 Invoke-Test -Name 'quotes arguments the way CommandLineToArgvW expects' -Body {
     Assert-True ((ConvertTo-WindowsArgument 'plain') -eq 'plain') 'plain'
     Assert-True ((ConvertTo-WindowsArgument 'two words') -eq '"two words"') 'spaces'
@@ -418,4 +565,5 @@ Write-Host ''
 Write-Host ("Passed: {0}  Failed: {1}" -f $script:Passed, $script:Failed)
 if ($script:Failed -gt 0) { exit 1 }
 exit 0
+
 

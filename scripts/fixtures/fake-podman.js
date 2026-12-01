@@ -13,7 +13,7 @@ if (!statePath || !logPath) {
 }
 
 const argv = process.argv.slice(2);
-fs.appendFileSync(logPath, JSON.stringify({ pid: process.pid, argv }) + '\n');
+fs.appendFileSync(logPath, JSON.stringify({ pid: process.pid, ts: Date.now(), argv }) + '\n');
 
 function readState() {
   try {
@@ -57,6 +57,22 @@ if (command === 'machine' && argv[1] === 'start') {
 }
 
 if (command === 'inspect') {
+  // Hold one of the pipes open through a descendant. Used to prove that pipe
+  // draining is bounded by the global deadline.
+  if (state.holdStdio && !state.heldPid) {
+    const child = spawn(process.execPath, ['-e', 'setTimeout(()=>{},120000)'], {
+      stdio: [
+        'ignore',
+        state.holdStdio === 'stdout' ? 'inherit' : 'ignore',
+        state.holdStdio === 'stderr' ? 'inherit' : 'ignore',
+      ],
+    });
+    const next = readState();
+    next.heldPid = child.pid;
+    writeState(next);
+    fs.writeFileSync(path.join(path.dirname(statePath), 'held.pid'), String(child.pid));
+  }
+
   // Spawn the descendant BEFORE any artificial delay: the timeout test kills
   // this process while it is sleeping, and the child must already exist.
   if (state.spawnOnInspect && !state.spawnedPid) {
@@ -94,6 +110,7 @@ if (command === 'inspect') {
 }
 
 if (command === 'start') {
+  if (state.startDelayMs) sleep(state.startDelayMs);
   if (state.containerStartEffect) {
     const next = readState();
     next.containerRunning = true;

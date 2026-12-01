@@ -13,6 +13,8 @@
 param(
     [string]$PodmanExe = 'C:\Users\Master\AppData\Local\Programs\Podman\podman.exe',
     [string[]]$PodmanArgPrefix = @(),
+    [string]$TaskkillExe = (Join-Path $env:SystemRoot 'System32\taskkill.exe'),
+    [string[]]$TaskkillArgPrefix = @(),
     [string]$Machine = 'podman-machine-default',
     [string]$Container = 'openrecapper',
     [string]$LogPath = 'D:\RPG\openrecapper\data\service\startup.log',
@@ -88,11 +90,13 @@ function Wait-ProcessExit {
 function Stop-ProcessTree {
     param([int]$ProcessId)
 
-    $taskkill = Join-Path $env:SystemRoot 'System32\taskkill.exe'
-    if (Test-Path -LiteralPath $taskkill) {
+    if ((Get-RemainingMs) -le 0) { return $false }
+
+    if (Test-Path -LiteralPath $TaskkillExe) {
         $psi = New-Object System.Diagnostics.ProcessStartInfo
-        $psi.FileName = $taskkill
-        $psi.Arguments = "/PID $ProcessId /T /F"
+        $psi.FileName = $TaskkillExe
+        $psi.Arguments = ((@($TaskkillArgPrefix) + @("/PID $ProcessId /T /F")) |
+            ForEach-Object { ConvertTo-WindowsArgument $_ }) -join ' '
         $psi.UseShellExecute = $false
         $psi.CreateNoWindow = $true
         $psi.RedirectStandardOutput = $true
@@ -100,9 +104,10 @@ function Stop-ProcessTree {
 
         $killer = New-Object System.Diagnostics.Process
         $killer.StartInfo = $psi
+        $taskkillWait = [Math]::Min(10000, (Get-RemainingMs))
         try {
             [void]$killer.Start()
-            [void]$killer.WaitForExit(10000)
+            if ($taskkillWait -gt 0) { [void]$killer.WaitForExit($taskkillWait) }
         } catch {
             # Fall through to the .NET kill below.
         }
@@ -111,14 +116,21 @@ function Stop-ProcessTree {
         } catch { }
     }
 
-    if (Wait-ProcessExit -ProcessId $ProcessId -TimeoutMs 3000) { return $true }
+    $confirmWait = [Math]::Min(3000, (Get-RemainingMs))
+    if ($confirmWait -gt 0 -and (Wait-ProcessExit -ProcessId $ProcessId -TimeoutMs $confirmWait)) {
+        return $true
+    }
+
+    if ((Get-RemainingMs) -le 0) { return $false }
 
     try {
         $process = Get-Process -Id $ProcessId -ErrorAction Stop
         $process.Kill()
     } catch { }
 
-    return (Wait-ProcessExit -ProcessId $ProcessId -TimeoutMs 5000)
+    $finalWait = [Math]::Min(5000, (Get-RemainingMs))
+    if ($finalWait -le 0) { return $false }
+    return (Wait-ProcessExit -ProcessId $ProcessId -TimeoutMs $finalWait)
 }
 
 <#
@@ -174,13 +186,16 @@ function Invoke-Native {
     # If a descendant still holds the pipe, WaitAll times out and we report
     # the output as unavailable instead of blocking forever.
     $pipesDrained = $false
-    try {
-        $pipesDrained = [System.Threading.Tasks.Task]::WaitAll(
-            [System.Threading.Tasks.Task[]]@($stdoutTask, $stderrTask),
-            3000
-        )
-    } catch {
-        $pipesDrained = $false
+    $pipeWait = [Math]::Min(3000, (Get-RemainingMs))
+    if ($pipeWait -gt 0) {
+        try {
+            $pipesDrained = [System.Threading.Tasks.Task]::WaitAll(
+                [System.Threading.Tasks.Task[]]@($stdoutTask, $stderrTask),
+                $pipeWait
+            )
+        } catch {
+            $pipesDrained = $false
+        }
     }
 
     $stdout = ''
@@ -206,10 +221,15 @@ function Invoke-Native {
         Where-Object { $_ -and $_.Trim().Length -gt 0 } |
         ForEach-Object { $_.Trim() }) -join [Environment]::NewLine
 
+    # Confirmed only when the process object reports it exited. A timed-out
+    # process whose tree could not be stopped inside the budget is a failure.
+    $treeConfirmed = (-not $timedOut) -or $hasExited
+
     return [pscustomobject]@{
         ExitCode = $exitCode
         TimedOut = $timedOut
-        Killed = $killed
+        Killed = ($timedOut -and $hasExited)
+        TreeConfirmed = $treeConfirmed
         PipesDrained = $pipesDrained
         Output = $text
         DurationMs = [int]($script:Watch.ElapsedMilliseconds - $startedAt)
@@ -264,6 +284,10 @@ if ($probe.ExitCode -ne 0) {
     if ($machineStart.TimedOut) {
         if ((Get-RemainingMs) -le 0) { Exit-BudgetExhausted }
         Write-Log ("ERRO: podman machine start excedeu {0}s (timeout individual)." -f $MachineStartTimeoutSeconds)
+        if (-not $machineStart.TreeConfirmed) {
+            Write-Log 'ERRO: não foi possível confirmar o encerramento da árvore do processo.'
+            exit 5
+        }
     }
 }
 
@@ -304,6 +328,9 @@ $state = Invoke-Podman -PodmanArgs @('inspect', '--format', '{{.State.Running}}'
 
 if ($state.TimedOut) {
     Write-Log ("ERRO: podman inspect excedeu {0}s." -f $ProbeTimeoutSeconds)
+    if (-not $state.TreeConfirmed) {
+        Write-Log 'ERRO: não foi possível confirmar o encerramento da árvore do processo.'
+    }
     exit 5
 }
 
@@ -325,7 +352,11 @@ if ($state.Output.Trim() -ne 'true') {
     Write-PodmanOutput -Prefix '  podman: ' -Text $containerStart.Output
 
     if ($containerStart.TimedOut) {
+        if ((Get-RemainingMs) -le 0) { Exit-BudgetExhausted }
         Write-Log ("ERRO: podman start excedeu {0}s (timeout individual)." -f $MachineStartTimeoutSeconds)
+        if (-not $containerStart.TreeConfirmed) {
+            Write-Log 'ERRO: não foi possível confirmar o encerramento da árvore do processo.'
+        }
         exit 5
     }
 }
@@ -339,6 +370,9 @@ $verify = Invoke-Podman -PodmanArgs @('inspect', '--format', '{{.State.Running}}
 
 if ($verify.TimedOut) {
     Write-Log ("ERRO: podman inspect excedeu {0}s." -f $ProbeTimeoutSeconds)
+    if (-not $verify.TreeConfirmed) {
+        Write-Log 'ERRO: não foi possível confirmar o encerramento da árvore do processo.'
+    }
     exit 5
 }
 
@@ -348,9 +382,17 @@ if ($verify.ExitCode -ne 0 -or $verify.Output.Trim() -ne 'true') {
     exit 4
 }
 
+$remaining = Get-RemainingMs
+if ($remaining -le 0) {
+    # Do not start an external call after the budget is gone. The container was
+    # already verified running above, so this is a known, logged state.
+    Write-Log 'OpenRecapper está ativo (health=skipped-budget).'
+    exit 0
+}
+
 $health = Invoke-Podman `
     -PodmanArgs @('inspect', '--format', '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}', $Container) `
-    -TimeoutMs ([Math]::Min($ProbeTimeoutSeconds * 1000, (Get-RemainingMs)))
+    -TimeoutMs ([Math]::Min($ProbeTimeoutSeconds * 1000, $remaining))
 
 $healthText = if ($health.ExitCode -eq 0 -and $health.Output.Trim()) { $health.Output.Trim() } else { 'unknown' }
 
