@@ -1,0 +1,107 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const { spawn } = require('child_process');
+
+const statePath = process.env.OCR_FAKE_STATE;
+const logPath = process.env.OCR_FAKE_LOG;
+
+if (!statePath || !logPath) {
+  process.stderr.write('fake-podman: OCR_FAKE_STATE/OCR_FAKE_LOG not set\n');
+  process.exit(90);
+}
+
+const argv = process.argv.slice(2);
+fs.appendFileSync(logPath, JSON.stringify({ pid: process.pid, argv }) + '\n');
+
+function readState() {
+  try {
+    const raw = fs.readFileSync(statePath, 'utf8').replace(/^\uFEFF/, '');
+    return JSON.parse(raw);
+  } catch {
+    return {};
+  }
+}
+
+function writeState(state) {
+  fs.writeFileSync(statePath, JSON.stringify(state));
+}
+
+function sleep(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+const state = readState();
+const command = argv[0] || '';
+
+if (command === 'info') {
+  if (state.infoDelayMs) sleep(state.infoDelayMs);
+  if (state.infoOk) {
+    process.stdout.write('amd64\n');
+    process.exit(0);
+  }
+  process.stderr.write('Cannot connect to Podman. fake\n');
+  process.exit(125);
+}
+
+if (command === 'machine' && argv[1] === 'start') {
+  if (state.machineStartEffect) {
+    const next = readState();
+    next.infoOk = true;
+    writeState(next);
+    process.exit(0);
+  }
+  process.stderr.write('fake: machine start failed\n');
+  process.exit(125);
+}
+
+if (command === 'inspect') {
+  // Spawn the descendant BEFORE any artificial delay: the timeout test kills
+  // this process while it is sleeping, and the child must already exist.
+  if (state.spawnOnInspect && !state.spawnedPid) {
+    const child = spawn(process.execPath, ['-e', 'setTimeout(()=>{},120000)'], {
+      stdio: 'ignore',
+      detached: false,
+    });
+    const next = readState();
+    next.spawnedPid = child.pid;
+    writeState(next);
+    fs.writeFileSync(path.join(path.dirname(statePath), 'child.pid'), String(child.pid));
+  }
+
+  if (state.inspectDelayMs) sleep(state.inspectDelayMs);
+
+  const joined = argv.join(' ');
+
+  if (joined.indexOf('State.Health') >= 0) {
+    process.stdout.write((state.health || 'none') + '\n');
+    process.exit(0);
+  }
+
+  if (!state.containerExists) {
+    process.stderr.write('fake: no such container\n');
+    process.exit(125);
+  }
+
+  if (joined.indexOf('State.Running') >= 0) {
+    process.stdout.write((state.containerRunning ? 'true' : 'false') + '\n');
+    process.exit(0);
+  }
+
+  process.stdout.write('unknown\n');
+  process.exit(0);
+}
+
+if (command === 'start') {
+  if (state.containerStartEffect) {
+    const next = readState();
+    next.containerRunning = true;
+    writeState(next);
+    process.exit(0);
+  }
+  process.stderr.write('fake: start failed\n');
+  process.exit(125);
+}
+
+process.exit(0);
