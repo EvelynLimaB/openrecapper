@@ -44,6 +44,9 @@ export class SilenceFiller extends Transform {
   /** Wall-clock ms when the last chunk was received (0 = first chunk). */
   private lastChunkTime = 0;
 
+  /** Clock source. Injectable so stream tests are byte-deterministic. */
+  private readonly now: () => number;
+
   /** Total silence bytes injected (for diagnostics). */
   private silenceBytesInserted = 0;
 
@@ -56,9 +59,10 @@ export class SilenceFiller extends Transform {
    *   auto-closes and a new SilenceFiller is created for the same user —
    *   ensures the gap between streams is filled with silence.
    */
-  constructor(initialLastChunkTime = 0) {
+  constructor(initialLastChunkTime = 0, now: () => number = Date.now) {
     super();
     this.lastChunkTime = initialLastChunkTime;
+    this.now = now;
   }
 
   _transform(
@@ -66,7 +70,7 @@ export class SilenceFiller extends Transform {
     _encoding: BufferEncoding,
     callback: TransformCallback,
   ): void {
-    const now = Date.now();
+    const now = this.now();
 
     if (this.lastChunkTime > 0) {
       const gapMs = now - this.lastChunkTime;

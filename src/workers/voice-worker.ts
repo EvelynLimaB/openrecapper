@@ -6,12 +6,10 @@ import {
   EndBehaviorType,
 } from '@discordjs/voice';
 import * as dgVoice from '@discordjs/voice';
-import { createWriteStream, WriteStream } from 'fs';
 import path from 'path';
-import { Transform } from 'stream';
 import { Client } from 'discord.js';
 import { OpusDecodingStream } from '../services/opus-decoder';
-import { SilenceFiller } from '../services/silence-filler';
+import { RecordingSink } from '../services/recording-sink';
 import { LiveTranscriptionService } from '../services/live-transcription-service';
 
 export interface VoiceWorkerOptions {
@@ -22,6 +20,8 @@ export interface VoiceWorkerOptions {
   // client). Text/REST work stays on the primary client.
   client: Client;
   liveTranscription?: LiveTranscriptionService;
+  /** Test seam. Defaults to `new RecordingSink({ filePath })`. */
+  createSink?: (filePath: string) => RecordingSink;
 }
 
 export interface StopResult {
@@ -30,11 +30,18 @@ export interface StopResult {
   userStartTimes: Map<string, number>; // filePath -> timestamp (ms) when user's audio first started
   sessionStartedAt: number; // timestamp (ms) when the VoiceWorker started
   sessionDir: string;
+  /** Non-empty when a speaker's PCM file could not be flushed cleanly. */
+  writeErrors: string[];
 }
 
 interface UserStream {
   filePath: string;
-  writeStream: WriteStream;
+  sink: RecordingSink;
+  decoder: OpusDecodingStream;
+  /** The current opus subscription; destroyed first during stop(). */
+  opusStream: NodeJS.ReadableStream & { destroy: () => void };
+  /** Resolves when the decoder has emitted its last chunk. */
+  done: Promise<void>;
   userId: string;
   startedAt: number; // Date.now() when this user's stream first started writing
 }
@@ -48,10 +55,13 @@ export class VoiceWorker {
   // Track the first time each user started speaking (persists across stream reconnections)
   // Key: userId, Value: { filePath, startedAt }
   private userFirstStart: Map<string, { filePath: string; startedAt: number }> = new Map();
-  // Track wall-clock ms when the last PCM chunk was written for each user.
-  // Persists across opus-stream reconnections so a new SilenceFiller can fill
-  // the gap between the old stream's end and the new stream's start.
-  private userLastChunkTime: Map<string, number> = new Map();
+  // One persistent sink (file handle + silence filler) per speaker. Opus
+  // subscriptions reconnect after silence; the sink must not.
+  private sinks: Map<string, RecordingSink> = new Map();
+  // Set synchronously by stop(), before any await, so a late speaking.start
+  // cannot create a new subscription while the session is being torn down.
+  private stopping = false;
+  private stopPromise: Promise<StopResult> | null = null;
   // Timestamp (ms) of the most recent opus packet received from ANY user.
   // Used by the silence-timeout feature to decide when to auto-leave.
   private lastVoiceActivityAt: number = 0;
@@ -227,6 +237,13 @@ export class VoiceWorker {
   }
 
   private startUserStream(userId: string, receiver: any): void {
+    // Must be the very first check: during stop() no new subscription or sink
+    // may be created, even if Discord emits a late speaking.start.
+    if (this.stopping) {
+      console.log(`[VoiceWorker] Ignoring stream start for ${userId}: worker is stopping`);
+      return;
+    }
+
     // Final safety guard: no bot should ever reach receiver.subscribe().
     // This protects every caller of startUserStream(), including both
     // speaking.start and pre-subscription.
@@ -237,9 +254,15 @@ export class VoiceWorker {
 
     const filePath = path.join(this.options.outputDir, `${userId}.pcm`);
 
-    // Append mode: if the opus stream auto-closes on silence and restarts,
-    // we don't lose earlier audio
-    const writeStream = createWriteStream(filePath, { flags: 'a' });
+    // Reuse the speaker's sink across opus reconnections. Opening a second
+    // append stream on the same path interleaves writes and leaks the old fd.
+    let sink = this.sinks.get(userId);
+    if (!sink) {
+      const createSink =
+        this.options.createSink ?? ((target: string) => new RecordingSink({ filePath: target }));
+      sink = createSink(filePath);
+      this.sinks.set(userId, sink);
+    }
 
     // Use Manual end behavior — we control when the stream ends (at stop time)
     // This keeps a single long-lived subscription for the entire recording session
@@ -251,16 +274,8 @@ export class VoiceWorker {
 
     const decoder = new OpusDecodingStream();
 
-    // SilenceFiller inserts zero-filled PCM to preserve real-time gaps.
-    // Discord only delivers opus packets during active speech; without this,
-    // the PCM file would concatenate speech segments with no silence between
-    // them, destroying temporal alignment in the mixdown.
-    //
-    // If this user had a previous opus stream that auto-closed (silence timeout),
-    // seed the SilenceFiller with the last chunk timestamp so the gap between
-    // streams is properly filled with silence in the PCM file.
-    const prevLastChunk = this.userLastChunkTime.get(userId) ?? 0;
-    const silenceFiller = new SilenceFiller(prevLastChunk);
+    // The sink's SilenceFiller is persistent, so a gap that spans a
+    // reconnection is filled with real silence without any seeding.
 
     // If live transcription is enabled, tee the decoded PCM to both file and Deepgram.
     // NOTE: Live transcription gets the raw decoded stream (without silence filling)
@@ -330,11 +345,9 @@ export class VoiceWorker {
         requestLiveStream();
       });
 
-      // Silence-filled stream goes to the file for correct mixdown
-      silenceFiller.pipe(writeStream, { end: false });
-      decoder.pipe(silenceFiller);
+      sink.writeFrom(decoder);
     } else {
-      decoder.pipe(silenceFiller).pipe(writeStream, { end: false });
+      sink.writeFrom(decoder);
     }
 
     // Update last-activity timestamp on every opus packet so the silence
@@ -366,25 +379,37 @@ export class VoiceWorker {
 
     opusStream.pipe(decoder);
 
-    // If the opus stream auto-closes (e.g. ~30s silence despite Manual mode),
-    // clean up so the next speaking event can re-subscribe.
-    //
-    // Persist the SilenceFiller's last-chunk time so the next stream can fill
-    // the gap between this stream's end and the next stream's start.
-    opusStream.on('end', () => {
-      const lastTime = silenceFiller.getLastChunkTime();
+    // The decoder — not the opus stream — is the last writer. Detaching on
+    // opusStream 'end' would drop frames still buffered in the decoder.
+    let resolveDone!: () => void;
+    const done = new Promise<void>((resolve) => { resolveDone = resolve; });
 
-      if (lastTime > 0) {
-        this.userLastChunkTime.set(userId, lastTime);
+    let released = false;
+    const releaseSubscription = () => {
+      if (released) return; // idempotent across end/close/error
+      released = true;
+
+      const entry = this.userStreams.get(userId);
+      if (entry && entry.decoder === decoder) {
+        this.userStreams.delete(userId);
       }
 
+      // detach() ignores a stale decoder, so an old release cannot detach the
+      // subscription that replaced it.
+      sink.detach(decoder);
+      resolveDone();
+    };
+
+    decoder.once('end', releaseSubscription);
+    decoder.once('close', releaseSubscription);
+    decoder.once('error', releaseSubscription);
+
+    opusStream.on('end', () => {
       console.log(
         `[VoiceWorker] Opus stream ended for user ${userId} (will re-subscribe on next speech)`
       );
 
-      this.userStreams.delete(userId);
-
-      // Close the Deepgram WS for this user so it doesn't timeout
+      // Close the Deepgram WS for this user so it doesn't timeout.
       if (this.options.liveTranscription) {
         this.options.liveTranscription.closeStreamForUser(userId);
       }
@@ -394,7 +419,10 @@ export class VoiceWorker {
 
     this.userStreams.set(userId, {
       filePath,
-      writeStream,
+      sink,
+      decoder,
+      opusStream,
+      done,
       userId,
       startedAt: now,
     });
@@ -410,16 +438,58 @@ export class VoiceWorker {
     }
   }
 
-  async stop(): Promise<StopResult> {
-    // Destroy voice connection
+  stop(): Promise<StopResult> {
+    // Synchronous transition: no await before this flag is set.
+    if (this.stopPromise) return this.stopPromise;
+    this.stopping = true;
+    this.stopPromise = this.doStop();
+    return this.stopPromise;
+  }
+
+  private async doStop(): Promise<StopResult> {
+    // 1. Stop the Opus input for every subscription. The connection itself is
+    //    destroyed only after the buffered bytes have been flushed.
+    const entries = Array.from(this.userStreams.values());
+    for (const entry of entries) {
+      try {
+        entry.opusStream.destroy();
+      } catch {
+        // Already gone.
+      }
+    }
+
+    // 2. Wait for the decoder to emit its last chunk.
+    const DECODER_DRAIN_TIMEOUT_MS = 5_000;
+    await Promise.all(
+      entries.map(async (entry) => {
+        await Promise.race([
+          entry.done,
+          new Promise<void>((resolve) => setTimeout(resolve, DECODER_DRAIN_TIMEOUT_MS)),
+        ]);
+        if (!entry.decoder.readableEnded) {
+          try { entry.decoder.destroy(); } catch { /* already gone */ }
+        }
+      }),
+    );
+
+    // 3+4. Filler, then WriteStream — and wait for the OS to acknowledge.
+    const closeResults = await Promise.allSettled(
+      Array.from(this.sinks.values()).map((sink) => sink.close()),
+    );
+    const writeErrors = closeResults
+      .filter((result): result is PromiseRejectedResult => result.status === 'rejected')
+      .map((result) =>
+        result.reason instanceof Error ? result.reason.message : String(result.reason),
+      );
+
+    for (const message of writeErrors) {
+      console.error(`[VoiceWorker] PCM flush failed: ${message}`);
+    }
+
+    // 5. Only now drop the voice connection.
     if (this.connection) {
       this.connection.destroy();
       this.connection = null;
-    }
-
-    // Close all currently-open write streams
-    for (const [, userStream] of this.userStreams) {
-      userStream.writeStream.end();
     }
 
     // Build results from userFirstStart (which tracks ALL users who ever spoke,
@@ -436,7 +506,7 @@ export class VoiceWorker {
 
     this.userStreams.clear();
     this.userFirstStart.clear();
-    this.userLastChunkTime.clear();
+    this.sinks.clear();
     this.speaking.clear();
 
     return {
@@ -445,6 +515,7 @@ export class VoiceWorker {
       userStartTimes,
       sessionStartedAt: this.sessionStartedAt,
       sessionDir: this.options.outputDir,
+      writeErrors,
     };
   }
 
