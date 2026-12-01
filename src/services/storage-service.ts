@@ -1,4 +1,4 @@
-import { S3Client, PutObjectCommand, HeadBucketCommand } from '@aws-sdk/client-s3';
+﻿import { S3Client, PutObjectCommand, HeadBucketCommand } from '@aws-sdk/client-s3';
 import * as crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
@@ -62,11 +62,27 @@ export class StorageIntegrityError extends Error {
 export interface StorageServiceOptions {
   /** Test seam. Defaults to a real S3Client built from Config. */
   client?: S3Client;
+  /**
+   * Test seam used to simulate a swap between validation and open. It runs
+   * immediately before the descriptor is opened. Never set in production.
+   */
+  beforeOpen?: (logical: string) => Promise<void> | void;
+}
+
+interface FileIdentity {
+  dev: bigint;
+  ino: bigint;
+  size: bigint;
+  mtimeMs: number;
 }
 
 interface SourceEntry {
   logical: string;
   absolute: string;
+  /** Filled by resolveSafe before any upload. */
+  realPath?: string;
+  /** Filled by resolveSafe before any upload. */
+  identity?: FileIdentity;
   size: number;
   contentType: string;
   expectedSha256?: string;
@@ -83,9 +99,11 @@ function newPublicationId(): string {
 export class StorageService {
   private client: S3Client;
   private bucket: string;
+  private readonly beforeOpen?: (logical: string) => Promise<void> | void;
 
   constructor(options: StorageServiceOptions = {}) {
     this.bucket = Config.R2_BUCKET;
+    this.beforeOpen = options.beforeOpen;
     this.client =
       options.client ??
       new S3Client({
@@ -144,6 +162,10 @@ export class StorageService {
       throw new AmbiguousSessionError(sessionDir);
     }
 
+    if (classification.status === 'valid') {
+      await this.verifySourcePcm(sessionDir, classification.manifest);
+    }
+
     const entries =
       classification.status === 'valid'
         ? await this.entriesFromManifest(sessionDir, classification.manifest)
@@ -151,9 +173,12 @@ export class StorageService {
 
     // Validate the whole plan BEFORE the first PUT. This rejects traversal,
     // absolute paths, UNC/drive letters and symlinks with zero network calls.
+    // The identity captured here is the one the upload must open.
     for (const entry of entries) {
       const resolved = await this.resolveSafe(sessionDir, entry.logical);
       entry.absolute = resolved.absolute;
+      entry.realPath = resolved.realPath;
+      entry.identity = resolved.identity;
       entry.size = resolved.size;
     }
 
@@ -238,6 +263,63 @@ export class StorageService {
       parts: remoteParts,
       publicBase,
     };
+  }
+
+  /**
+   * The manifest must describe the PCM that is actually in the session. A
+   * truncated or replaced source would otherwise republish an old generation
+   * as if it were current.
+   */
+  private async verifySourcePcm(
+    sessionDir: string,
+    manifest: import('./wav-segments').Manifest,
+  ): Promise<void> {
+    const logical = manifest.audio.combinedPcm;
+
+    if (
+      !logical ||
+      logical.includes('/') ||
+      logical.includes('\\') ||
+      logical === '.' ||
+      logical === '..'
+    ) {
+      throw new ManifestInvalidError(sessionDir, 'combined PCM name is not a bare filename');
+    }
+
+    const pcmPath = path.join(sessionDir, logical);
+
+    let stat: fs.Stats;
+    try {
+      stat = await fs.promises.stat(pcmPath);
+    } catch {
+      throw new ManifestInvalidError(sessionDir, 'combined PCM is missing');
+    }
+
+    if (!stat.isFile() || stat.size !== manifest.audio.sourceBytes) {
+      throw new ManifestInvalidError(
+        sessionDir,
+        `combined PCM size (${stat.size}) does not match the manifest (${manifest.audio.sourceBytes})`,
+      );
+    }
+
+    const hash = crypto.createHash('sha256');
+    let remaining = manifest.audio.alignedBytes;
+    const stream = fs.createReadStream(pcmPath);
+
+    for await (const chunk of stream) {
+      if (remaining <= 0) break;
+      const buf = chunk as Buffer;
+      const slice = buf.length <= remaining ? buf : buf.subarray(0, remaining);
+      hash.update(slice);
+      remaining -= slice.length;
+    }
+
+    if (hash.digest('hex') !== manifest.audio.sourceSha256) {
+      throw new ManifestInvalidError(
+        sessionDir,
+        'combined PCM hash does not match the manifest',
+      );
+    }
   }
 
   private async entriesFromManifest(
@@ -326,7 +408,12 @@ export class StorageService {
   private async resolveSafe(
     sessionDir: string,
     logical: string,
-  ): Promise<{ absolute: string; size: number }> {
+  ): Promise<{
+    absolute: string;
+    realPath: string;
+    size: number;
+    identity: FileIdentity;
+  }> {
     if (!logical || typeof logical !== 'string') {
       throw new Error('Empty path in publication plan');
     }
@@ -343,30 +430,62 @@ export class StorageService {
     }
 
     const root = await fs.promises.realpath(sessionDir);
+    const rootPrefix = root.endsWith(path.sep) ? root : root + path.sep;
     let current = root;
 
     for (let i = 0; i < components.length; i += 1) {
       current = path.join(current, components[i]);
-      const stat = await fs.promises.lstat(current);
+      // bigint stats give a stable inode identity on both platforms.
+      const stat = await fs.promises.lstat(current, { bigint: true });
       if (stat.isSymbolicLink()) {
-        throw new Error(`Symlink rejected: ${logical}`);
+        // On Windows this also covers directory junctions, which Node reports
+        // as symbolic links.
+        throw new Error(`Symlink/reparse point rejected: ${logical}`);
       }
       if (i < components.length - 1 && !stat.isDirectory()) {
         throw new Error(`Not a directory in path: ${logical}`);
       }
     }
 
-    const finalStat = await fs.promises.lstat(current);
+    const finalStat = await fs.promises.lstat(current, { bigint: true });
     if (!finalStat.isFile()) {
       throw new Error(`Not a regular file: ${logical}`);
     }
 
     const realParent = await fs.promises.realpath(path.dirname(current));
-    if (realParent !== root && !realParent.startsWith(root + path.sep)) {
+    if (realParent !== root && !realParent.startsWith(rootPrefix)) {
       throw new Error(`Resolved path escapes the session: ${logical}`);
     }
 
-    return { absolute: current, size: finalStat.size };
+    const realPath = await fs.promises.realpath(current);
+    const expectedReal = path.resolve(root, ...components);
+    const caseInsensitive = process.platform === 'win32';
+    const samePath = caseInsensitive
+      ? realPath.toLowerCase() === expectedReal.toLowerCase()
+      : realPath === expectedReal;
+    if (!samePath) {
+      throw new Error(`Resolved path does not match the validated path: ${logical}`);
+    }
+
+    if (process.platform === 'win32') {
+      if (!realPath.toLowerCase().startsWith(root.toLowerCase() + path.sep)) {
+        throw new Error(`Resolved path escapes the session: ${logical}`);
+      }
+    } else if (!realPath.startsWith(rootPrefix)) {
+      throw new Error(`Resolved path escapes the session: ${logical}`);
+    }
+
+    return {
+      absolute: current,
+      realPath,
+      size: Number(finalStat.size),
+      identity: {
+        dev: finalStat.dev,
+        ino: finalStat.ino,
+        size: finalStat.size,
+        mtimeMs: Number(finalStat.mtimeMs),
+      },
+    };
   }
 
   private async putVerified(
@@ -375,20 +494,62 @@ export class StorageService {
     expectedSha256?: string,
   ): Promise<string> {
     return this.withRetries(async () => {
+      const identity = entry.identity;
+      const realPath = entry.realPath;
+      if (!identity || !realPath) {
+        throw new Error(`Unresolved file identity: ${entry.logical}`);
+      }
+
+      if (this.beforeOpen) {
+        await this.beforeOpen(entry.logical);
+      }
+
       const noFollow =
         process.platform === 'win32' ? 0 : (fs.constants.O_NOFOLLOW ?? 0);
+      // The descriptor is opened exactly once and every byte comes from it.
       const handle = await fs.promises.open(
         entry.absolute,
         fs.constants.O_RDONLY | noFollow,
       );
 
       try {
-        const before = await handle.stat();
+        const before = await handle.stat({ bigint: true });
         if (!before.isFile()) {
           throw new Error(`Not a regular file: ${entry.logical}`);
         }
-        if (before.size !== entry.size) {
-          throw new Error(`File changed before upload: ${entry.logical}`);
+
+        // Bind the opened descriptor to the identity captured during
+        // validation. A swapped file or directory fails here, before any PUT.
+        if (
+          before.dev !== identity.dev ||
+          before.ino !== identity.ino ||
+          before.size !== identity.size ||
+          Number(before.mtimeMs) !== identity.mtimeMs
+        ) {
+          throw new FileChangedDuringUploadError(
+            entry.logical,
+            'validated identity differs from the opened descriptor',
+          );
+        }
+
+        // Linux: the kernel tells us which path the descriptor really opened.
+        if (process.platform !== 'win32') {
+          try {
+            const fdPath = await fs.promises.readlink(`/proc/self/fd/${handle.fd}`);
+            if (fdPath !== realPath) {
+              throw new FileChangedDuringUploadError(
+                entry.logical,
+                'opened descriptor resolves to a different path',
+              );
+            }
+          } catch (err) {
+            if (err instanceof FileChangedDuringUploadError) throw err;
+            // /proc is unavailable: the inode identity check above still holds.
+          }
+        }
+
+        if (Number(before.size) !== entry.size) {
+          throw new FileChangedDuringUploadError(entry.logical, 'size changed before upload');
         }
 
         const hash = crypto.createHash('sha256');
@@ -438,10 +599,10 @@ export class StorageService {
 
         // The descriptor is the only source of truth: revalidate it after the
         // read instead of trusting the path metadata from before the upload.
-        const after = await handle.stat();
+        const after = await handle.stat({ bigint: true });
         if (
           after.size !== before.size ||
-          after.mtimeMs !== before.mtimeMs ||
+          Number(after.mtimeMs) !== Number(before.mtimeMs) ||
           after.ino !== before.ino ||
           after.dev !== before.dev
         ) {
@@ -523,3 +684,5 @@ export class StorageService {
     }
   }
 }
+
+

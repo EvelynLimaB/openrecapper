@@ -1,4 +1,4 @@
-import * as crypto from 'crypto';
+﻿import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -33,6 +33,7 @@ interface FakeClient {
   state: {
     failWhen?: (key: string) => boolean;
     onChunk?: (key: string, total: number) => void;
+    failAfterBytes?: number;
   };
 }
 
@@ -73,6 +74,9 @@ function makeFakeClient(): FakeClient {
           chunks.push(buf);
           total += buf.length;
           state.onChunk?.(key, total);
+          if (state.failAfterBytes && total >= state.failAfterBytes) {
+            throw new Error('simulated interrupted body');
+          }
         }
         bytes = Buffer.concat(chunks);
       }
@@ -300,6 +304,7 @@ async function main(): Promise<void> {
       }
       assert(blocked, 'final-component symlink accepted');
       assert(fake.puts.length === 0, 'final-component symlink reached the network');
+      console.log('   (final-component symlink rejected before any PUT)');
     }
 
     // Symlink in an intermediate component.
@@ -333,6 +338,7 @@ async function main(): Promise<void> {
       }
       assert(blocked, 'intermediate-component symlink accepted');
       assert(fake.puts.length === 0, 'intermediate-component symlink reached the network');
+      console.log('   (intermediate-component symlink rejected before any PUT)');
     }
 
     // 6. File changed during upload (append / truncate).
@@ -430,6 +436,191 @@ async function main(): Promise<void> {
       true,
     );
 
+    // 10. File swapped (same size) between validation and open: zero PUT.
+    {
+      const seeded = await seedSession(root, 'g_8_1000');
+      const manifest = readManifest(seeded.sessionDir);
+      const logical = manifest.audio.parts[0].file;
+      const absolute = path.join(seeded.sessionDir, logical);
+      const original = fs.readFileSync(absolute);
+
+      let swapped = false;
+      const fake = makeFakeClient();
+      const storage = new StorageService({
+        client: fake.client,
+        beforeOpen: (entryLogical) => {
+          if (entryLogical !== logical || swapped) return;
+          swapped = true;
+          fs.renameSync(absolute, `${absolute}.bak`);
+          fs.writeFileSync(absolute, Buffer.alloc(original.length, 9));
+        },
+      });
+
+      let failed = false;
+      let identityFailure = false;
+      try {
+        await storage.uploadSession(seeded.sessionDir);
+      } catch (err) {
+        failed = true;
+        identityFailure = err instanceof FileChangedDuringUploadError;
+      }
+
+      assert(swapped, 'swap hook did not run');
+      assert(failed, 'same-size file swap was accepted');
+      assert(identityFailure, `unexpected error: ${identityFailure}`);
+      assert(fake.puts.length === 0, 'a swapped file reached the network');
+    }
+
+    // 11. Directory swapped between validation and open: zero PUT.
+    {
+      const seeded = await seedSession(root, 'g_9_1000');
+      const manifest = readManifest(seeded.sessionDir);
+      const generation = manifest.audio.generation as string;
+      const generationDir = path.join(seeded.sessionDir, 'segments', generation);
+      const copyDir = `${generationDir}-copy`;
+
+      let swapped = false;
+      const fake = makeFakeClient();
+      const storage = new StorageService({
+        client: fake.client,
+        beforeOpen: () => {
+          if (swapped) return;
+          swapped = true;
+          fs.cpSync(generationDir, copyDir, { recursive: true });
+          fs.renameSync(generationDir, `${generationDir}-orig`);
+          fs.renameSync(copyDir, generationDir);
+        },
+      });
+
+      let failed = false;
+      try {
+        await storage.uploadSession(seeded.sessionDir);
+      } catch (err) {
+        failed = err instanceof FileChangedDuringUploadError;
+      }
+      assert(swapped, 'directory swap hook did not run');
+      assert(failed, 'directory swap was accepted');
+      assert(fake.puts.length === 0, 'a swapped directory reached the network');
+    }
+
+    // 12. Junction/reparse point in an intermediate component (Windows).
+    if (process.platform === 'win32') {
+      const seeded = await seedSession(root, 'g_11_1000');
+      const manifest = readManifest(seeded.sessionDir);
+      const generation = manifest.audio.generation as string;
+      const generationDir = path.join(seeded.sessionDir, 'segments', generation);
+      const realDir = `${generationDir}-real`;
+
+      fs.renameSync(generationDir, realDir);
+      let junctionCreated = false;
+      try {
+        fs.symlinkSync(realDir, generationDir, 'junction');
+        junctionCreated = true;
+      } catch {
+        console.log('   (junction test skipped: junction creation failed)');
+      }
+
+      if (junctionCreated) {
+        const fake = makeFakeClient();
+        const storage = new StorageService({ client: fake.client });
+        let blocked = false;
+        try {
+          await storage.uploadSession(seeded.sessionDir);
+        } catch {
+          blocked = true;
+        }
+        assert(blocked, 'junction intermediate component was accepted');
+        assert(fake.puts.length === 0, 'junction reached the network');
+        console.log('   (Windows junction rejected before any PUT)');
+      }
+    }
+
+    // 13. Valid manifest + emptied PCM: fail closed, preserve the publication.
+    {
+      const seeded = await seedSession(root, 'g_10_1000');
+      const fake = makeFakeClient();
+      const storage = new StorageService({ client: fake.client });
+
+      const first = await storage.uploadSession(seeded.sessionDir);
+      const stableBefore = Buffer.from(fake.objects.get(first.manifestKey)!.bytes);
+      const keysBefore = Array.from(fake.objects.keys());
+
+      fs.truncateSync(seeded.pcm, 0);
+
+      let failed = false;
+      try {
+        await storage.uploadSession(seeded.sessionDir);
+      } catch (err) {
+        failed = err instanceof ManifestInvalidError;
+      }
+
+      assert(failed, 'emptied PCM was published from a stale manifest');
+      assert(
+        fake.objects.get(first.manifestKey)!.bytes.equals(stableBefore),
+        'stable manifest changed after the stale-source failure',
+      );
+      for (const key of keysBefore) {
+        assert(fake.objects.has(key), `previous object removed: ${key}`);
+      }
+      assert(fake.deletes.length === 0, 'stale source triggered DeleteObject');
+    }
+
+    // 14. Same-size PCM replacement: hash mismatch, preserve publication.
+    {
+      const seeded = await seedSession(root, 'g_12_1000');
+      const fake = makeFakeClient();
+      const storage = new StorageService({ client: fake.client });
+
+      const first = await storage.uploadSession(seeded.sessionDir);
+      const stableBefore = Buffer.from(fake.objects.get(first.manifestKey)!.bytes);
+      const pcmSize = fs.statSync(seeded.pcm).size;
+      fs.writeFileSync(seeded.pcm, Buffer.alloc(pcmSize, 0));
+
+      let failed = false;
+      try {
+        await storage.uploadSession(seeded.sessionDir);
+      } catch (err) {
+        failed = err instanceof ManifestInvalidError;
+      }
+
+      assert(failed, 'same-size PCM replacement was accepted');
+      assert(
+        fake.objects.get(first.manifestKey)!.bytes.equals(stableBefore),
+        'stable manifest changed after the PCM replacement',
+      );
+    }
+
+    // 15. Interrupted body during a later publication: previous publication
+    // survives, no DeleteObject, stable manifest untouched.
+    {
+      const seeded = await seedSession(root, 'g_13_1000');
+      const fake = makeFakeClient();
+      const storage = new StorageService({ client: fake.client });
+
+      const first = await storage.uploadSession(seeded.sessionDir);
+      const stableBefore = Buffer.from(fake.objects.get(first.manifestKey)!.bytes);
+      const keysBefore = Array.from(fake.objects.keys());
+
+      fake.state.failAfterBytes = 10;
+
+      let failed = false;
+      try {
+        await storage.uploadSession(seeded.sessionDir);
+      } catch {
+        failed = true;
+      }
+
+      assert(failed, 'interrupted upload must abort');
+      assert(
+        fake.objects.get(first.manifestKey)!.bytes.equals(stableBefore),
+        'stable manifest changed after an interrupted upload',
+      );
+      for (const key of keysBefore) {
+        assert(fake.objects.has(key), `previous object removed: ${key}`);
+      }
+      assert(fake.deletes.length === 0, 'interrupted upload issued DeleteObject');
+    }
+
     console.log('✅ storage upload: remote manifest body, versioned keys, descriptor integrity, path safety');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -440,3 +631,4 @@ main().catch((err) => {
   console.error(err);
   process.exit(1);
 });
+
