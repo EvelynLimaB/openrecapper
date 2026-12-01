@@ -73,6 +73,19 @@ if (command === 'inspect') {
     fs.writeFileSync(path.join(path.dirname(statePath), 'held.pid'), String(child.pid));
   }
 
+  // Descendant that outlives the root: the job object must kill it after the
+  // parent exits, before the watchdog reports success.
+  if (state.spawnDetachedOnInspect && !state.detachedPid) {
+    const child = spawn(process.execPath, ['-e', 'setTimeout(()=>{},120000)'], {
+      stdio: 'ignore',
+      detached: false,
+    });
+    const next = readState();
+    next.detachedPid = child.pid;
+    writeState(next);
+    fs.writeFileSync(path.join(path.dirname(statePath), 'detached.pid'), String(child.pid));
+  }
+
   // Spawn the descendant BEFORE any artificial delay: the timeout test kills
   // this process while it is sleeping, and the child must already exist.
   if (state.spawnOnInspect && !state.spawnedPid) {

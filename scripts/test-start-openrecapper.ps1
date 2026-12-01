@@ -490,7 +490,7 @@ Invoke-Test -Name 'bounds pipe draining when a child holds stderr' -Body {
 Invoke-Test -Name 'fails when taskkill cannot confirm termination in budget' -Body {
     $marker = Join-Path ([System.IO.Path]::GetTempPath()) ('ocr-taskkill-' + [guid]::NewGuid().ToString('n') + '.log')
 
-    $case = Invoke-Case -Name 'slow-taskkill' -ExpectedExit 5 -HarnessTimeoutMs 30000 -TaskkillMarker $marker -TaskkillMode 'hang' -Params @{
+    $case = Invoke-Case -Name 'slow-taskkill' -ExpectedExit 6 -HarnessTimeoutMs 30000 -TaskkillMarker $marker -TaskkillMode 'hang' -Params @{
         ReadyTimeoutSeconds = 3
         ProbeTimeoutSeconds = 1
         TotalBudgetSeconds = 4
@@ -507,8 +507,18 @@ Invoke-Test -Name 'fails when taskkill cannot confirm termination in budget' -Bo
         Assert-True ($case.Elapsed -le 8) "slow taskkill exceeded the budget: $($case.Elapsed)s"
         Assert-True (Test-Path -LiteralPath $marker) 'fake taskkill never ran'
         Assert-True ((Get-Content -LiteralPath $marker | Measure-Object).Count -ge 1) 'fake taskkill marker empty'
-        Assert-True ($case.Log -match 'não foi possível confirmar o encerramento da árvore do processo') `
-            'unconfirmed termination was not reported'
+        # The hung helper must be gone shortly after the watchdog returns,
+        # before the test's own emergency cleanup.
+        foreach ($line in (Get-Content -LiteralPath $marker)) {
+            if (-not $line.Trim()) { continue }
+            $helperPid = [int](($line | ConvertFrom-Json).pid)
+            $deadline = (Get-Date).AddSeconds(2)
+            while ((Get-Date) -lt $deadline -and (Get-Process -Id $helperPid -ErrorAction SilentlyContinue)) {
+                Start-Sleep -Milliseconds 100
+            }
+            Assert-True ($null -eq (Get-Process -Id $helperPid -ErrorAction SilentlyContinue)) `
+                "taskkill helper $helperPid is still alive"
+        }
     } finally {
         $pids = @()
         foreach ($call in $case.Calls) { $pids += [int]$call.pid }
@@ -570,6 +580,100 @@ Invoke-Test -Name 'passes /PID, pid, /T and /F as separate arguments' -Body {
         }
         Stop-LeftoverPids -Pids $pids
         Remove-Item -LiteralPath $marker -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $case.Dir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# --- 12c. taskkill fails; fallback + job still clean the tree --------------
+Invoke-Test -Name 'recovers when taskkill fails' -Body {
+    $marker = Join-Path ([System.IO.Path]::GetTempPath()) ('ocr-taskkill-fail-' + [guid]::NewGuid().ToString('n') + '.log')
+
+    $case = Invoke-Case -Name 'taskkill-fail' -ExpectedExit 5 -HarnessTimeoutMs 30000 -TaskkillMarker $marker -TaskkillMode 'fail' -Params @{
+        ReadyTimeoutSeconds = 5
+        ProbeTimeoutSeconds = 1
+        TotalBudgetSeconds = 10
+        TaskkillExe = $nodeExe
+        TaskkillArgPrefix = @($fakeTaskkill)
+    } -State @{
+        infoOk = $true
+        containerExists = $true
+        containerRunning = $true
+        inspectDelayMs = 60000
+    }
+
+    try {
+        Assert-True ($case.Elapsed -le 8) "taskkill failure exceeded the budget: $($case.Elapsed)s"
+        foreach ($call in $case.Calls) {
+            $leftover = Get-Process -Id ([int]$call.pid) -ErrorAction SilentlyContinue
+            Assert-True ($null -eq $leftover) "podman pid $($call.pid) survived a failed taskkill"
+        }
+    } finally {
+        $pids = @()
+        foreach ($call in $case.Calls) { $pids += [int]$call.pid }
+        if (Test-Path -LiteralPath $marker) {
+            foreach ($line in (Get-Content -LiteralPath $marker)) {
+                if (-not $line.Trim()) { continue }
+                try { $pids += [int](($line | ConvertFrom-Json).pid) } catch { }
+            }
+        }
+        Stop-LeftoverPids -Pids $pids
+        Remove-Item -LiteralPath $marker -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $case.Dir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# --- 12d. Descendant outliving the root is killed before success -----------
+Invoke-Test -Name 'kills a descendant that outlives the root' -Body {
+    $case = Invoke-Case -Name 'detached-descendant' -ExpectedExit 0 -HarnessTimeoutMs 30000 -Params @{
+        ReadyTimeoutSeconds = 8
+        ProbeTimeoutSeconds = 2
+        TotalBudgetSeconds = 15
+    } -State @{
+        infoOk = $true
+        containerExists = $true
+        containerRunning = $true
+        health = 'healthy'
+        spawnDetachedOnInspect = $true
+    }
+
+    $detachedPid = 0
+    try {
+        $pidPath = Join-Path $case.Dir 'detached.pid'
+        Assert-True (Test-Path -LiteralPath $pidPath) 'fake did not spawn a detached descendant'
+        $detachedPid = [int](Get-Content -LiteralPath $pidPath -Raw)
+
+        Start-Sleep -Milliseconds 500
+        Assert-True ($null -eq (Get-Process -Id $detachedPid -ErrorAction SilentlyContinue)) `
+            "detached descendant $detachedPid survived a successful run"
+        Assert-LogLine -Log $case.Log -Message 'OpenRecapper está ativo (health=healthy).'
+    } finally {
+        Stop-LeftoverPids -Pids @($detachedPid)
+        Remove-Item -LiteralPath $case.Dir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# --- 12e. Unconfirmed tree is a failure, never a success ------------------
+# A descendant surviving its root cannot be reproduced reliably on this host
+# (TerminateProcess takes the child with it), so the decision path is injected.
+Invoke-Test -Name 'fails when the tree cannot be confirmed' -Body {
+    $case = Invoke-Case -Name 'unconfirmed-tree' -ExpectedExit 5 -HarnessTimeoutMs 30000 -Params @{
+        ReadyTimeoutSeconds = 5
+        ProbeTimeoutSeconds = 2
+        TotalBudgetSeconds = 20
+        SimulateTreeUnconfirmed = 'true'
+    } -State @{
+        infoOk = $true
+        containerExists = $true
+        containerRunning = $true
+        health = 'healthy'
+    }
+
+    try {
+        Assert-True ($case.Log -match 'pipes ou descendentes ainda ativos') `
+            "unconfirmed tree was not reported`n--- log ---`n$($case.Log)"
+        Assert-True ($case.Log -notmatch 'health=') 'health ran after an unconfirmed tree'
+    } finally {
+        foreach ($call in $case.Calls) { Stop-LeftoverPids -Pids @([int]$call.pid) }
         Remove-Item -LiteralPath $case.Dir -Recurse -Force -ErrorAction SilentlyContinue
     }
 }

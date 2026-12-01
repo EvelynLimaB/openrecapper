@@ -15,6 +15,9 @@ param(
     [string[]]$PodmanArgPrefix = @(),
     [string]$TaskkillExe = (Join-Path $env:SystemRoot 'System32\taskkill.exe'),
     [string[]]$TaskkillArgPrefix = @(),
+    # Test seams. Never set in production.
+    [string]$DisableJobObject = 'false',
+    [string]$SimulateTreeUnconfirmed = 'false',
     [string]$Machine = 'podman-machine-default',
     [string]$Container = 'openrecapper',
     [string]$LogPath = 'D:\RPG\openrecapper\data\service\startup.log',
@@ -26,6 +29,31 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
+
+# Job objects guarantee that descendants die with the helper even when the
+# root process has already exited. Used on timeout and after a normal exit so
+# no auxiliary process can be left behind.
+if (-not ('OcrJobNative' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class OcrJobNative
+{
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    public static extern IntPtr CreateJobObject(IntPtr lpJobAttributes, string lpName);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool TerminateJobObject(IntPtr hJob, uint uExitCode);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool CloseHandle(IntPtr hObject);
+}
+'@
+}
 
 $scriptRoot = $PSScriptRoot
 if ([string]::IsNullOrWhiteSpace($scriptRoot)) {
@@ -107,15 +135,33 @@ function Stop-ProcessTree {
         $killer = New-Object System.Diagnostics.Process
         $killer.StartInfo = $psi
         $taskkillWait = [Math]::Min(10000, (Get-RemainingMs))
+        $helperExited = $false
+
         try {
             [void]$killer.Start()
-            if ($taskkillWait -gt 0) { [void]$killer.WaitForExit($taskkillWait) }
+            if ($taskkillWait -gt 0) { $helperExited = $killer.WaitForExit($taskkillWait) }
         } catch {
-            # Fall through to the .NET kill below.
+            # Fall through to the explicit kill below.
         }
-        try {
-            if ($killer.HasExited) { $killer.Dispose() }
-        } catch { }
+
+        if (-not $helperExited) {
+            try { $killer.Kill() } catch { }
+            $helperWait = [Math]::Min(2000, (Get-RemainingMs))
+            if ($helperWait -gt 0) {
+                try { $helperExited = $killer.WaitForExit($helperWait) } catch { }
+            }
+        }
+
+        $helperGone = $false
+        try { $helperGone = $killer.HasExited } catch { }
+        if ($helperGone) {
+            try { $killer.Dispose() } catch { }
+        }
+
+        if (-not $helperGone) {
+            # A helper we cannot terminate means the cleanup is unconfirmed.
+            return $false
+        }
     }
 
     $confirmWait = [Math]::Min(3000, (Get-RemainingMs))
@@ -159,9 +205,22 @@ function Invoke-Native {
 
     $process = New-Object System.Diagnostics.Process
     $process.StartInfo = $psi
+    $jobHandle = [IntPtr]::Zero
 
     try {
         [void]$process.Start()
+
+        if ($DisableJobObject -ne 'true') {
+            $jobHandle = [OcrJobNative]::CreateJobObject([IntPtr]::Zero, $null)
+            if ($jobHandle -ne [IntPtr]::Zero) {
+                try {
+                    [void][OcrJobNative]::AssignProcessToJobObject($jobHandle, $process.Handle)
+                } catch {
+                    # Assignment can fail for an already-exited process; the
+                    # timeout path still uses taskkill as before.
+                }
+            }
+        }
     } catch {
         return [pscustomobject]@{
             ExitCode = 127
@@ -183,6 +242,14 @@ function Invoke-Native {
     if (-not $exited) {
         $timedOut = $true
         $killed = Stop-ProcessTree -ProcessId $process.Id
+    }
+
+    # Kill the whole job, including descendants that outlived the root. This
+    # runs on success too, so no auxiliary process is left behind.
+    if ($jobHandle -ne [IntPtr]::Zero) {
+        try { [void][OcrJobNative]::TerminateJobObject($jobHandle, 1) } catch { }
+        try { [void][OcrJobNative]::CloseHandle($jobHandle) } catch { }
+        $jobHandle = [IntPtr]::Zero
     }
 
     # If a descendant still holds the pipe, WaitAll times out and we report
@@ -223,9 +290,13 @@ function Invoke-Native {
         Where-Object { $_ -and $_.Trim().Length -gt 0 } |
         ForEach-Object { $_.Trim() }) -join [Environment]::NewLine
 
-    # Confirmed only when the process object reports it exited. A timed-out
-    # process whose tree could not be stopped inside the budget is a failure.
-    $treeConfirmed = (-not $timedOut) -or $hasExited
+    # Confirmed only when the root exited AND both pipes closed. Open pipes
+    # mean a descendant is still alive or still writing, which is a failure.
+    $treeConfirmed = $hasExited -and $pipesDrained
+
+    if ($SimulateTreeUnconfirmed -eq 'true') {
+        $treeConfirmed = $false
+    }
 
     return [pscustomobject]@{
         ExitCode = $exitCode
@@ -249,6 +320,11 @@ function Exit-BudgetExhausted {
     exit 6
 }
 
+function Exit-TreeUnconfirmed {
+    Write-Log 'ERRO: não foi possível confirmar o encerramento da árvore do processo (pipes ou descendentes ainda ativos).'
+    exit 5
+}
+
 Rotate-Log
 Write-Log 'Verificando Podman Machine...'
 
@@ -262,6 +338,9 @@ if ($remaining -le 0) { Exit-BudgetExhausted }
 
 $probe = Invoke-Podman -PodmanArgs @('info', '--format', '{{.Host.Arch}}') `
     -TimeoutMs ([Math]::Min($ProbeTimeoutSeconds * 1000, $remaining))
+
+if ($probe.TimedOut -and (Get-RemainingMs) -le 0) { Exit-BudgetExhausted }
+if (-not $probe.TreeConfirmed) { Exit-TreeUnconfirmed }
 
 if ($probe.TimedOut) {
     Write-Log ("ERRO: podman info excedeu {0}s (timeout individual)." -f $ProbeTimeoutSeconds)
@@ -283,8 +362,10 @@ if ($probe.ExitCode -ne 0) {
 
     Write-PodmanOutput -Prefix '  podman: ' -Text $machineStart.Output
 
+    if ($machineStart.TimedOut -and (Get-RemainingMs) -le 0) { Exit-BudgetExhausted }
+    if (-not $machineStart.TreeConfirmed) { Exit-TreeUnconfirmed }
+
     if ($machineStart.TimedOut) {
-        if ((Get-RemainingMs) -le 0) { Exit-BudgetExhausted }
         Write-Log ("ERRO: podman machine start excedeu {0}s (timeout individual)." -f $MachineStartTimeoutSeconds)
         if (-not $machineStart.TreeConfirmed) {
             Write-Log 'ERRO: não foi possível confirmar o encerramento da árvore do processo.'
@@ -305,6 +386,9 @@ while ($true) {
 
     $lastProbe = Invoke-Podman -PodmanArgs @('info', '--format', '{{.Host.Arch}}') `
         -TimeoutMs ([Math]::Min($ProbeTimeoutSeconds * 1000, $remaining))
+
+    if ($lastProbe.TimedOut -and (Get-RemainingMs) -le 0) { Exit-BudgetExhausted }
+    if (-not $lastProbe.TreeConfirmed) { Exit-TreeUnconfirmed }
 
     if ($lastProbe.ExitCode -eq 0) { $ready = $true; break }
     if ($script:Watch.ElapsedMilliseconds -ge $readyDeadline) { break }
@@ -327,6 +411,9 @@ if ($remaining -le 0) { Exit-BudgetExhausted }
 
 $state = Invoke-Podman -PodmanArgs @('inspect', '--format', '{{.State.Running}}', $Container) `
     -TimeoutMs ([Math]::Min($ProbeTimeoutSeconds * 1000, $remaining))
+
+if ($state.TimedOut -and (Get-RemainingMs) -le 0) { Exit-BudgetExhausted }
+if (-not $state.TreeConfirmed) { Exit-TreeUnconfirmed }
 
 if ($state.TimedOut) {
     Write-Log ("ERRO: podman inspect excedeu {0}s." -f $ProbeTimeoutSeconds)
@@ -353,8 +440,10 @@ if ($state.Output.Trim() -ne 'true') {
 
     Write-PodmanOutput -Prefix '  podman: ' -Text $containerStart.Output
 
+    if ($containerStart.TimedOut -and (Get-RemainingMs) -le 0) { Exit-BudgetExhausted }
+    if (-not $containerStart.TreeConfirmed) { Exit-TreeUnconfirmed }
+
     if ($containerStart.TimedOut) {
-        if ((Get-RemainingMs) -le 0) { Exit-BudgetExhausted }
         Write-Log ("ERRO: podman start excedeu {0}s (timeout individual)." -f $MachineStartTimeoutSeconds)
         if (-not $containerStart.TreeConfirmed) {
             Write-Log 'ERRO: não foi possível confirmar o encerramento da árvore do processo.'
@@ -369,6 +458,9 @@ if ($remaining -le 0) { Exit-BudgetExhausted }
 
 $verify = Invoke-Podman -PodmanArgs @('inspect', '--format', '{{.State.Running}}', $Container) `
     -TimeoutMs ([Math]::Min($ProbeTimeoutSeconds * 1000, $remaining))
+
+if ($verify.TimedOut -and (Get-RemainingMs) -le 0) { Exit-BudgetExhausted }
+if (-not $verify.TreeConfirmed) { Exit-TreeUnconfirmed }
 
 if ($verify.TimedOut) {
     Write-Log ("ERRO: podman inspect excedeu {0}s." -f $ProbeTimeoutSeconds)
@@ -395,6 +487,9 @@ if ($remaining -le 0) {
 $health = Invoke-Podman `
     -PodmanArgs @('inspect', '--format', '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}', $Container) `
     -TimeoutMs ([Math]::Min($ProbeTimeoutSeconds * 1000, $remaining))
+
+if ($health.TimedOut -and (Get-RemainingMs) -le 0) { Exit-BudgetExhausted }
+if (-not $health.TreeConfirmed) { Exit-TreeUnconfirmed }
 
 $healthText = if ($health.ExitCode -eq 0 -and $health.Output.Trim()) { $health.Output.Trim() } else { 'unknown' }
 

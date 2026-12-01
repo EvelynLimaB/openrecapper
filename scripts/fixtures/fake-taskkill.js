@@ -16,6 +16,10 @@ if (process.env.OCR_TASKKILL_MODE === 'hang') {
   process.exit(0);
 }
 
+if (process.env.OCR_TASKKILL_MODE === 'fail') {
+  process.exit(1);
+}
+
 const pidIndex = argv.indexOf('/PID');
 if (pidIndex >= 0) {
   const target = Number(argv[pidIndex + 1]);
