@@ -1,0 +1,241 @@
+'use strict';
+
+/**
+ * Setup-code + hotkey logic tests. Runs with plain Node, no Electron:
+ *
+ *   node test-app-logic.js
+ */
+
+const assert = require('node:assert');
+
+const {
+  DEFAULT_HOTKEYS,
+  base64UrlEncode,
+  parsePairCode,
+  applyPairCode,
+  normalizeConfig,
+  normalizeAccelerator,
+  validateShortcutSet,
+} = require('./main.js');
+
+let passed = 0;
+const failures = [];
+
+function test(name, fn) {
+  try {
+    fn();
+    passed += 1;
+    console.log(`  ok   ${name}`);
+  } catch (err) {
+    failures.push({ name, err });
+    console.log(`  FAIL ${name}`);
+    console.log(`       ${err && err.message ? err.message : err}`);
+  }
+}
+
+/** Build the exact string the bot's `/pair` produces. */
+function makeCode(payload, withPrefix = true) {
+  const segment = base64UrlEncode(Buffer.from(JSON.stringify(payload), 'utf8'));
+  return withPrefix ? `ocrpair:${segment}` : segment;
+}
+
+const WEBHOOK = 'https://discord.com/api/webhooks/1234567890/token-abc_XYZ';
+
+const GOOD = {
+  v: 1,
+  webhookUrl: WEBHOOK,
+  secret: 's3cr3t-value-0123456789',
+  channelId: '111111111111111111',
+  guildId: '222222222222222222',
+  dmUserId: '333333333333333333',
+  slots: [
+    { slot: 1, name: 'Kasane', color: '#3498db' },
+    { slot: 2, name: 'Aoi', color: '#E74C3C' },
+  ],
+};
+
+console.log('parsePairCode');
+
+// 1. A hand-built code decodes back into its fields.
+test('1. decodifica código gerado à mão', () => {
+  const parsed = parsePairCode(makeCode(GOOD));
+  assert.strictEqual(parsed.ok, true, parsed.message);
+  const data = parsed.data;
+  assert.strictEqual(data.v, 1);
+  assert.strictEqual(data.webhookUrl, WEBHOOK);
+  assert.strictEqual(data.secret, GOOD.secret);
+  assert.strictEqual(data.channelId, GOOD.channelId);
+  assert.strictEqual(data.guildId, GOOD.guildId);
+  assert.strictEqual(data.dmUserId, GOOD.dmUserId);
+  assert.deepStrictEqual(data.slots, [
+    { slot: 1, name: 'Kasane', color: '#3498DB' },
+    { slot: 2, name: 'Aoi', color: '#E74C3C' },
+  ]);
+});
+
+// 2. The "ocrpair:" prefix is optional.
+test('2. aceita sem o prefixo ocrpair:', () => {
+  const withPrefix = parsePairCode(makeCode(GOOD, true));
+  const without = parsePairCode(makeCode(GOOD, false));
+  assert.strictEqual(without.ok, true, without.message);
+  assert.deepStrictEqual(without.data, withPrefix.data);
+  // Surrounding whitespace and wrapped lines are tolerated.
+  const messy = parsePairCode(`  ${makeCode(GOOD, true).slice(0, 12)}\n${makeCode(GOOD, true).slice(12)}  `);
+  assert.strictEqual(messy.ok, true, messy.message);
+});
+
+// 3. Another version is refused.
+test('3. rejeita v diferente de 1', () => {
+  const parsed = parsePairCode(makeCode({ ...GOOD, v: 2 }));
+  assert.strictEqual(parsed.ok, false);
+  assert.match(parsed.message, /Versão/);
+});
+
+// 4. Empty secret is refused.
+test('4. rejeita secret vazio', () => {
+  assert.strictEqual(parsePairCode(makeCode({ ...GOOD, secret: '' })).ok, false);
+  assert.strictEqual(parsePairCode(makeCode({ ...GOOD, secret: '   ' })).ok, false);
+  const { secret, ...withoutSecret } = GOOD;
+  assert.strictEqual(parsePairCode(makeCode(withoutSecret)).ok, false);
+});
+
+// 5. Slot numbers outside 1..9 are refused.
+test('5. rejeita slot fora de 1..9', () => {
+  assert.strictEqual(
+    parsePairCode(makeCode({ ...GOOD, slots: [{ slot: 0, name: 'Zero', color: '#3498DB' }] })).ok,
+    false,
+  );
+  assert.strictEqual(
+    parsePairCode(makeCode({ ...GOOD, slots: [{ slot: 10, name: 'Dez', color: '#3498DB' }] })).ok,
+    false,
+  );
+  assert.strictEqual(
+    parsePairCode(makeCode({ ...GOOD, slots: [{ slot: 1.5, name: 'Meio', color: '#3498DB' }] })).ok,
+    false,
+  );
+});
+
+// 6. Colours are normalised to upper case (#rrggbb -> #RRGGBB).
+test('6. normaliza cor minúscula para maiúscula', () => {
+  const parsed = parsePairCode(makeCode({ ...GOOD, slots: [{ slot: 4, name: 'Yue', color: '#0f9d58' }] }));
+  assert.strictEqual(parsed.ok, true, parsed.message);
+  assert.strictEqual(parsed.data.slots[0].color, '#0F9D58');
+});
+
+// Extra: malformed input never throws.
+test('6b. código inválido não lança', () => {
+  for (const bad of ['', '   ', 'ocrpair:', 'ocrpair:!!!!', 'ocrpair:' + base64UrlEncode(Buffer.from('nao-json')), null, 42]) {
+    const parsed = parsePairCode(bad);
+    assert.strictEqual(parsed.ok, false);
+    assert.strictEqual(typeof parsed.message, 'string');
+  }
+});
+
+console.log('\naccelerators');
+
+// 7. Accelerator validation: modifiers + key, no duplicates.
+test('7. valida atalho (aceita, vazio, sem modificador, duplicata)', () => {
+  const ok = normalizeAccelerator('Control+Alt+1');
+  assert.strictEqual(ok.ok, true, ok.message);
+  assert.strictEqual(ok.accelerator, 'Control+Alt+1');
+
+  assert.strictEqual(normalizeAccelerator('').ok, false);
+  assert.strictEqual(normalizeAccelerator('   ').ok, false);
+  assert.strictEqual(normalizeAccelerator('1').ok, false);
+  assert.match(normalizeAccelerator('1').message, /modificador/);
+  assert.strictEqual(normalizeAccelerator('F5').ok, false);
+  assert.strictEqual(normalizeAccelerator('Hyper+1').ok, false);
+  assert.strictEqual(normalizeAccelerator('Control+').ok, false);
+
+  // Aliases and case are canonicalised, so the comparison is case-insensitive.
+  assert.strictEqual(normalizeAccelerator('ctrl+alt+1').accelerator, 'Control+Alt+1');
+  assert.strictEqual(normalizeAccelerator('command+shift+k').accelerator, 'Shift+Super+K');
+
+  const clean = validateShortcutSet(
+    [{ slot: 1, name: 'Kasane', accelerator: 'Control+Alt+1' }],
+    { dm: 'Control+Alt+0', npc: 'Control+Alt+N', resend: 'Control+Alt+R' },
+  );
+  assert.strictEqual(clean.ok, true, clean.message);
+
+  const duplicated = validateShortcutSet(
+    [
+      { slot: 1, name: 'Kasane', accelerator: 'Control+Alt+1' },
+      { slot: 2, name: 'Aoi', accelerator: 'control+alt+1' },
+    ],
+    { dm: 'Control+Alt+0', npc: 'Control+Alt+N', resend: 'Control+Alt+R' },
+  );
+  assert.strictEqual(duplicated.ok, false);
+  assert.match(duplicated.message, /duplicado/i);
+
+  const clashWithHotkey = validateShortcutSet(
+    [{ slot: 1, name: 'Kasane', accelerator: 'Control+Alt+R' }],
+    { dm: 'Control+Alt+0', npc: 'Control+Alt+N', resend: 'Control+Alt+R' },
+  );
+  assert.strictEqual(clashWithHotkey.ok, false);
+});
+
+console.log('\nconfig migration');
+
+// 8. A legacy config (no accelerator/hotkeys) gains the defaults, losing nothing.
+test('8. migra config antiga sem perder dados', () => {
+  const legacy = {
+    webhookUrl: 'https://discord.com/api/webhooks/9/token',
+    secret: 'legacy-secret',
+    slots: [
+      { slot: 3, name: 'Mira', color: '#abcdef' },
+      { slot: 1, name: 'Kasane', color: '#3498DB' },
+    ],
+    activeSlot: 3,
+    alwaysOnTop: false,
+  };
+  const config = normalizeConfig(legacy);
+
+  assert.strictEqual(config.webhookUrl, legacy.webhookUrl);
+  assert.strictEqual(config.secret, legacy.secret);
+  assert.strictEqual(config.activeSlot, 3);
+  assert.strictEqual(config.alwaysOnTop, false);
+  assert.deepStrictEqual(
+    config.slots.map((s) => ({ slot: s.slot, name: s.name, color: s.color })),
+    [
+      { slot: 1, name: 'Kasane', color: '#3498DB' },
+      { slot: 3, name: 'Mira', color: '#ABCDEF' },
+    ],
+  );
+  assert.deepStrictEqual(
+    config.slots.map((s) => s.accelerator),
+    ['Control+Alt+1', 'Control+Alt+3'],
+  );
+  assert.deepStrictEqual(config.hotkeys, DEFAULT_HOTKEYS);
+  assert.strictEqual(config.dmUserId, '');
+});
+
+// Extra: applying a pair code keeps an existing webhook when the code has none.
+test('8b. applyPairCode mantém webhook quando vem null', () => {
+  const base = normalizeConfig({
+    webhookUrl: WEBHOOK,
+    secret: 'old-secret',
+    slots: [{ slot: 7, name: 'Velho', color: '#123456', accelerator: 'Control+Shift+7' }],
+  });
+  const parsed = parsePairCode(makeCode({ ...GOOD, webhookUrl: null }));
+  assert.strictEqual(parsed.ok, true, parsed.message);
+  const next = applyPairCode(base, parsed.data);
+
+  assert.strictEqual(next.webhookUrl, WEBHOOK);
+  assert.strictEqual(next.secret, GOOD.secret);
+  assert.strictEqual(next.dmUserId, GOOD.dmUserId);
+  assert.strictEqual(next.activeSlot, 1);
+  assert.deepStrictEqual(
+    next.slots.map((s) => s.slot),
+    [1, 2],
+  );
+  // Slot 1 did not exist before, so it takes the default accelerator.
+  assert.strictEqual(next.slots[0].accelerator, 'Control+Alt+1');
+  assert.strictEqual(validateShortcutSet(next.slots, next.hotkeys).ok, true);
+});
+
+if (failures.length > 0) {
+  console.error(`\n${failures.length} falha(s) de ${passed + failures.length} asserções.`);
+  process.exitCode = 1;
+} else {
+  console.log(`\n${passed} asserções passaram.`);
+}

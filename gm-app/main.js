@@ -3,7 +3,8 @@
 /**
  * OpenRecapper GM app — main process.
  *
- * One window + one tray + a handful of global hotkeys. Each hotkey builds an
+ * One window + one tray + configurable global hotkeys (accelerators per slot and
+ * dm/npc/resend in config.json). Each hotkey builds an
  * `ocr:` command signed with CONTROL_SECRET and POSTs it to the private-channel
  * webhook. The `at` field is the instant of the key press, so the label timeline
  * stays correct even when the network is slow.
@@ -36,13 +37,30 @@ const SEND_TIMEOUT_MS = 8000;
 const MAX_SLOTS = 9;
 const MAX_NAME_LENGTH = 80;
 const MAX_STATUS_LENGTH = 300;
+const MAX_ACCELERATOR_LENGTH = 64;
+
+/** Default hotkeys, also used as the migration target for old configs. */
+const DEFAULT_HOTKEYS = {
+  dm: 'Control+Alt+0',
+  npc: 'Control+Alt+N',
+  resend: 'Control+Alt+R',
+};
+
+const HOTKEY_LABELS = { dm: 'DM', npc: 'novo NPC', resend: 'reenviar' };
+
+/** Slot hotkey default: `Control+Alt+<slot>`. */
+function defaultAccelerator(slotNumber) {
+  return `Control+Alt+${slotNumber}`;
+}
 
 const DEFAULT_CONFIG = {
   webhookUrl: '',
   secret: '',
-  slots: [{ slot: 1, name: 'Kasane', color: '#3498DB' }],
+  dmUserId: '',
+  slots: [{ slot: 1, name: 'Kasane', color: '#3498DB', accelerator: defaultAccelerator(1) }],
   activeSlot: 1,
   alwaysOnTop: true,
+  hotkeys: { ...DEFAULT_HOTKEYS },
 };
 
 /** Palette used for auto-coloured NPCs. */
@@ -124,26 +142,143 @@ function clampName(value) {
     .slice(0, MAX_NAME_LENGTH);
 }
 
+// ---------------------------------------------------------------------------
+// Hotkey accelerators (pure): parse, canonicalise, compare
+// ---------------------------------------------------------------------------
+
+const MODIFIER_ALIASES = new Map([
+  ['control', 'Control'],
+  ['ctrl', 'Control'],
+  ['ctl', 'Control'],
+  ['alt', 'Alt'],
+  ['option', 'Alt'],
+  ['opt', 'Alt'],
+  ['shift', 'Shift'],
+  ['command', 'Super'],
+  ['cmd', 'Super'],
+  ['super', 'Super'],
+  ['meta', 'Super'],
+  ['win', 'Super'],
+]);
+
+const MODIFIER_ORDER = ['Control', 'Alt', 'Shift', 'Super'];
+
+/**
+ * Validate one accelerator (`Control+Alt+1`) and return its canonical form.
+ * Canonicalising keeps the duplicate check simple and case-insensitive.
+ * @param {unknown} value
+ * @returns {{ok: true, accelerator: string} | {ok: false, message: string}}
+ */
+function normalizeAccelerator(value) {
+  if (typeof value !== 'string') return { ok: false, message: 'atalho vazio' };
+  const trimmed = value.trim();
+  if (!trimmed) return { ok: false, message: 'atalho vazio' };
+  if (trimmed.length > MAX_ACCELERATOR_LENGTH) {
+    return { ok: false, message: 'atalho longo demais' };
+  }
+  const parts = trimmed.split('+');
+  if (parts.some((part) => part.trim() === '')) {
+    return { ok: false, message: 'atalho inválido (ex.: Control+Alt+1)' };
+  }
+
+  const keyToken = parts[parts.length - 1].trim();
+  const modifiers = [];
+  for (const part of parts.slice(0, -1)) {
+    const canonical = MODIFIER_ALIASES.get(part.trim().toLowerCase());
+    if (!canonical) return { ok: false, message: `modificador desconhecido: ${part.trim()}` };
+    if (!modifiers.includes(canonical)) modifiers.push(canonical);
+  }
+  if (modifiers.length === 0) {
+    return { ok: false, message: 'precisa de ao menos um modificador (Control, Alt, Shift ou Command)' };
+  }
+  if (MODIFIER_ALIASES.has(keyToken.toLowerCase())) {
+    return { ok: false, message: 'falta a tecla final do atalho' };
+  }
+
+  let prettyKey = keyToken;
+  if (/^[a-z0-9]$/i.test(keyToken)) prettyKey = keyToken.toUpperCase();
+  else if (/^f([1-9]|1\d|2[0-4])$/i.test(keyToken)) prettyKey = keyToken.toUpperCase();
+
+  modifiers.sort((a, b) => MODIFIER_ORDER.indexOf(a) - MODIFIER_ORDER.indexOf(b));
+  return { ok: true, accelerator: [...modifiers, prettyKey].join('+') };
+}
+
+/** Comparison key for duplicate detection (case-insensitive). */
+function acceleratorKey(value) {
+  const parsed = normalizeAccelerator(value);
+  if (parsed.ok) return parsed.accelerator.toLowerCase();
+  return String(value == null ? '' : value).trim().toLowerCase();
+}
+
+/**
+ * Every shortcut in play: each slot plus dm/npc/resend. Rejects invalid or
+ * duplicated accelerators so nothing is registered twice.
+ * @param {Array<{slot:number,name:string,accelerator?:string}>} slots
+ * @param {{dm?:string,npc?:string,resend?:string}} hotkeys
+ */
+function validateShortcutSet(slots, hotkeys) {
+  const entries = [];
+  for (const slot of slots || []) {
+    entries.push({
+      label: `slot ${slot.slot} (${slot.name})`,
+      accelerator: slot.accelerator || defaultAccelerator(slot.slot),
+    });
+  }
+  for (const name of Object.keys(DEFAULT_HOTKEYS)) {
+    entries.push({ label: HOTKEY_LABELS[name] || name, accelerator: hotkeys ? hotkeys[name] : undefined });
+  }
+
+  const seen = new Map();
+  for (const entry of entries) {
+    const check = normalizeAccelerator(entry.accelerator);
+    if (!check.ok) return { ok: false, message: `${entry.label}: ${check.message}` };
+    const key = acceleratorKey(check.accelerator);
+    if (seen.has(key)) {
+      return {
+        ok: false,
+        message: `Atalho duplicado "${check.accelerator}": usado em ${seen.get(key)} e ${entry.label}`,
+      };
+    }
+    seen.set(key, entry.label);
+  }
+  return { ok: true };
+}
+
 function normalizeSlots(input) {
   if (!Array.isArray(input)) return [];
   const seen = new Set();
   const slots = [];
   for (const raw of input) {
     if (!raw || typeof raw !== 'object') continue;
-    const slot = Number.parseInt(String(raw.slot), 10);
+    // Number.parseInt would accept "1abc"/1.9; require a clean integer.
+    const slotValue = Number(raw.slot);
+    const slot = Number.isInteger(slotValue) ? slotValue : NaN;
     if (!Number.isInteger(slot) || slot < 1 || slot > MAX_SLOTS) continue;
     if (seen.has(slot)) continue;
     const name = clampName(raw.name);
     if (!name) continue;
+    const accelerator = normalizeAccelerator(raw.accelerator);
     seen.add(slot);
     slots.push({
       slot,
       name,
       color: isHexColor(raw.color) ? String(raw.color).toUpperCase() : PALETTE[(slot - 1) % PALETTE.length],
+      accelerator: accelerator.ok ? accelerator.accelerator : defaultAccelerator(slot),
     });
   }
   slots.sort((a, b) => a.slot - b.slot);
   return slots;
+}
+
+/** Slots + hotkeys, defaulting whatever a legacy config is missing. */
+function normalizeHotkeys(raw) {
+  const source = raw && typeof raw === 'object' ? raw : {};
+  const hotkeys = {};
+  for (const name of Object.keys(DEFAULT_HOTKEYS)) {
+    const parsed = normalizeAccelerator(source[name]);
+    hotkeys[name] = parsed.ok ? parsed.accelerator : DEFAULT_HOTKEYS[name];
+  }
+  return hotkeys;
 }
 
 function normalizeConfig(raw) {
@@ -153,9 +288,11 @@ function normalizeConfig(raw) {
   const config = {
     webhookUrl: typeof source.webhookUrl === 'string' ? source.webhookUrl.trim() : '',
     secret: typeof source.secret === 'string' ? source.secret : '',
+    dmUserId: typeof source.dmUserId === 'string' ? source.dmUserId.trim() : '',
     slots: slots.length > 0 ? slots : DEFAULT_CONFIG.slots.map((s) => ({ ...s })),
     activeSlot: Number.isInteger(activeSlot) ? activeSlot : 0,
     alwaysOnTop: typeof source.alwaysOnTop === 'boolean' ? source.alwaysOnTop : true,
+    hotkeys: normalizeHotkeys(source.hotkeys),
   };
   if (!config.slots.some((s) => s.slot === config.activeSlot)) {
     config.activeSlot = config.slots[0] ? config.slots[0].slot : 0;
@@ -201,6 +338,144 @@ function validateWebhookUrl(value) {
     }
   }
   return { ok: true, url: url.toString() };
+}
+
+// ---------------------------------------------------------------------------
+// Pair code (`/pair` → `ocrpair:<base64url(JSON)>`) — pure
+// ---------------------------------------------------------------------------
+
+const PAIR_PREFIX = 'ocrpair:';
+
+/**
+ * Decode and validate a setup code. Never throws: every failure comes back as
+ * `{ ok: false, message }` so the window can show it in the status line.
+ * @param {unknown} input
+ */
+function parsePairCode(input) {
+  if (typeof input !== 'string') return { ok: false, message: 'Código de setup vazio' };
+  let raw = input.trim();
+  if (!raw) return { ok: false, message: 'Código de setup vazio' };
+  if (raw.slice(0, PAIR_PREFIX.length).toLowerCase() === PAIR_PREFIX) {
+    raw = raw.slice(PAIR_PREFIX.length);
+  }
+  // Discord users often paste codes wrapped across lines.
+  raw = raw.replace(/\s+/g, '');
+  if (!raw) return { ok: false, message: 'Código de setup vazio' };
+  if (!/^[A-Za-z0-9_-]+$/.test(raw)) {
+    return { ok: false, message: 'Código de setup inválido (base64url esperado)' };
+  }
+
+  let data;
+  try {
+    data = JSON.parse(base64UrlDecode(raw).toString('utf8'));
+  } catch {
+    return { ok: false, message: 'Código de setup ilegível (base64/JSON inválido)' };
+  }
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    return { ok: false, message: 'Código de setup não contém um objeto' };
+  }
+  if (data.v !== 1) {
+    return { ok: false, message: `Versão de setup não suportada: ${String(data.v)} (esperado 1)` };
+  }
+
+  const secret = typeof data.secret === 'string' ? data.secret : '';
+  if (!secret.trim()) return { ok: false, message: 'Código de setup sem secret' };
+
+  let webhookUrl = null;
+  if (data.webhookUrl != null) {
+    if (typeof data.webhookUrl !== 'string') {
+      return { ok: false, message: 'webhookUrl inválida no código de setup' };
+    }
+    const trimmedUrl = data.webhookUrl.trim();
+    if (trimmedUrl) {
+      const check = validateWebhookUrl(trimmedUrl);
+      if (!check.ok) return { ok: false, message: `Código de setup: ${check.message}` };
+      webhookUrl = check.url;
+    }
+  }
+
+  if (!Array.isArray(data.slots) || data.slots.length === 0) {
+    return { ok: false, message: 'Código de setup sem slots' };
+  }
+  const seen = new Set();
+  const slots = [];
+  for (const entry of data.slots) {
+    if (!entry || typeof entry !== 'object') {
+      return { ok: false, message: 'Slot inválido no código de setup' };
+    }
+    const slotValue = typeof entry.slot === 'boolean' ? NaN : Number(entry.slot);
+    if (!Number.isInteger(slotValue) || slotValue < 1 || slotValue > MAX_SLOTS) {
+      return { ok: false, message: `Slot fora de 1..${MAX_SLOTS} no código de setup` };
+    }
+    if (seen.has(slotValue)) {
+      return { ok: false, message: `Slot ${slotValue} repetido no código de setup` };
+    }
+    const name = clampName(entry.name);
+    if (!name) return { ok: false, message: `Slot ${slotValue} sem nome válido` };
+    if (!isHexColor(entry.color)) {
+      return { ok: false, message: `Cor inválida no slot ${slotValue} (use #RRGGBB)` };
+    }
+    seen.add(slotValue);
+    slots.push({ slot: slotValue, name, color: String(entry.color).toUpperCase() });
+  }
+  slots.sort((a, b) => a.slot - b.slot);
+
+  return {
+    ok: true,
+    data: {
+      v: 1,
+      webhookUrl,
+      secret,
+      channelId: data.channelId == null ? '' : String(data.channelId),
+      guildId: data.guildId == null ? '' : String(data.guildId),
+      dmUserId: data.dmUserId == null ? '' : String(data.dmUserId).trim(),
+      slots,
+    },
+  };
+}
+
+/** Every shortcut back to the shipped defaults (used when import clashes). */
+function resetShortcuts(config) {
+  return {
+    ...config,
+    slots: config.slots.map((s) => ({ ...s, accelerator: defaultAccelerator(s.slot) })),
+    hotkeys: { ...DEFAULT_HOTKEYS },
+  };
+}
+
+/**
+ * Merge a parsed pair code into a config: slots replace the roster, the first
+ * slot becomes active, and a null webhookUrl leaves the current one in place.
+ * Accelerators already chosen for the same slot numbers are kept when they do
+ * not collide with the other shortcuts.
+ */
+function applyPairCode(config, data) {
+  const base = normalizeConfig(config);
+  const previous = new Map(base.slots.map((s) => [s.slot, s.accelerator]));
+  const used = new Set(
+    [base.hotkeys.dm, base.hotkeys.npc, base.hotkeys.resend].map(acceleratorKey),
+  );
+
+  const slots = [];
+  for (const entry of data.slots) {
+    const fallback = defaultAccelerator(entry.slot);
+    let accelerator = previous.get(entry.slot) || fallback;
+    if (used.has(acceleratorKey(accelerator))) accelerator = fallback;
+    used.add(acceleratorKey(accelerator));
+    slots.push({ slot: entry.slot, name: entry.name, color: entry.color, accelerator });
+  }
+
+  const next = {
+    ...base,
+    secret: data.secret,
+    dmUserId: data.dmUserId || '',
+    slots,
+    activeSlot: slots[0].slot,
+  };
+  if (typeof data.webhookUrl === 'string' && data.webhookUrl) {
+    next.webhookUrl = data.webhookUrl;
+  }
+  return normalizeConfig(next);
 }
 
 // ---------------------------------------------------------------------------
@@ -399,9 +674,11 @@ function snapshot() {
     configured: isConfigured(config),
     webhookUrl: config.webhookUrl,
     hasSecret: Boolean(config.secret),
+    dmUserId: config.dmUserId || '',
     slots: config.slots.map((s) => ({ ...s })),
     activeSlot: config.activeSlot,
     alwaysOnTop: config.alwaysOnTop,
+    hotkeys: { ...config.hotkeys },
     lastLabel: state.lastLabel,
     status: { ...state.status },
     shortcutErrors: state.shortcutErrors.slice(),
@@ -617,12 +894,13 @@ function createWindow() {
 
 function buildTrayMenu() {
   const { Menu } = electron;
+  const { hotkeys } = state.config;
   const items = [
     { label: 'Mostrar janela', click: () => showWindow() },
     { label: 'Esconder janela', click: () => win && win.hide() },
     { type: 'separator' },
     {
-      label: 'Modo DM  (Ctrl+Alt+0)',
+      label: `Modo DM  (${hotkeys.dm})`,
       click: () => {
         sendAs('DM');
       },
@@ -631,7 +909,7 @@ function buildTrayMenu() {
   for (const slot of state.config.slots) {
     const marker = slot.slot === state.config.activeSlot ? '● ' : '   ';
     items.push({
-      label: `${marker}${slot.slot}. ${slot.name}  (Ctrl+Alt+${slot.slot})`,
+      label: `${marker}${slot.slot}. ${slot.name}  (${slot.accelerator})`,
       click: () => {
         sendSlot(slot.slot);
       },
@@ -640,14 +918,16 @@ function buildTrayMenu() {
   items.push(
     { type: 'separator' },
     {
-      label: 'Novo NPC…  (Ctrl+Alt+N)',
+      label: `Novo NPC…  (${hotkeys.npc})`,
       click: () => {
         showWindow();
         if (win && !win.isDestroyed()) win.webContents.send('npc-prompt');
       },
     },
     {
-      label: state.pending ? 'Reenviar último (pendente)' : 'Reenviar último  (Ctrl+Alt+R)',
+      label: state.pending
+        ? 'Reenviar último (pendente)'
+        : `Reenviar último  (${hotkeys.resend})`,
       click: () => {
         resendLast();
       },
@@ -691,31 +971,35 @@ function registerShortcuts() {
   globalShortcut.unregisterAll();
   const failures = [];
 
+  // A failing register() never aborts the loop: the remaining shortcuts are
+  // still registered and the failures are surfaced in the window.
   const register = (accelerator, label, handler) => {
     try {
       const ok = globalShortcut.register(accelerator, handler);
-      if (!ok) failures.push(label);
+      if (!ok) failures.push(`${label} (${accelerator})`);
     } catch (err) {
-      failures.push(`${label} (${err.message})`);
+      failures.push(`${label} (${accelerator} — ${err.message})`);
     }
   };
 
-  register('Control+Alt+0', 'Ctrl+Alt+0 (DM)', () => {
+  const { hotkeys } = state.config;
+
+  register(hotkeys.dm, 'DM', () => {
     sendAs('DM');
   });
 
   for (const slot of state.config.slots) {
-    register(`Control+Alt+${slot.slot}`, `Ctrl+Alt+${slot.slot} (${slot.name})`, () => {
+    register(slot.accelerator, `slot ${slot.slot} (${slot.name})`, () => {
       sendSlot(slot.slot);
     });
   }
 
-  register('Control+Alt+N', 'Ctrl+Alt+N (novo NPC)', () => {
+  register(hotkeys.npc, 'novo NPC', () => {
     showWindow();
     if (win && !win.isDestroyed()) win.webContents.send('npc-prompt');
   });
 
-  register('Control+Alt+R', 'Ctrl+Alt+R (reenviar)', () => {
+  register(hotkeys.resend, 'reenviar', () => {
     resendLast();
   });
 
@@ -736,7 +1020,7 @@ function applyAlwaysOnTop(value) {
 
 function handleSaveConfig(draft) {
   const input = draft && typeof draft === 'object' ? draft : {};
-  const next = { ...state.config };
+  const next = { ...state.config, slots: state.config.slots.map((s) => ({ ...s })) };
 
   if (typeof input.webhookUrl === 'string') {
     const check = validateWebhookUrl(input.webhookUrl.trim());
@@ -749,9 +1033,31 @@ function handleSaveConfig(draft) {
     next.secret = input.secret;
   }
   if (Array.isArray(input.slots)) {
+    // The UI always sends `accelerator`; validate it strictly instead of
+    // letting normalizeSlots silently fall back to the default.
+    for (const raw of input.slots) {
+      if (!raw || typeof raw !== 'object') continue;
+      if (!Object.prototype.hasOwnProperty.call(raw, 'accelerator')) continue;
+      const check = normalizeAccelerator(raw.accelerator);
+      if (!check.ok) {
+        return { ok: false, message: `Atalho do slot ${raw.slot}: ${check.message}` };
+      }
+    }
     const slots = normalizeSlots(input.slots);
     if (slots.length === 0) return { ok: false, message: 'Mantenha ao menos um slot no roster' };
     next.slots = slots;
+  }
+  if (input.hotkeys && typeof input.hotkeys === 'object' && !Array.isArray(input.hotkeys)) {
+    const hotkeys = { ...next.hotkeys };
+    for (const name of Object.keys(DEFAULT_HOTKEYS)) {
+      if (!Object.prototype.hasOwnProperty.call(input.hotkeys, name)) continue;
+      const check = normalizeAccelerator(input.hotkeys[name]);
+      if (!check.ok) {
+        return { ok: false, message: `Atalho ${HOTKEY_LABELS[name] || name}: ${check.message}` };
+      }
+      hotkeys[name] = check.accelerator;
+    }
+    next.hotkeys = hotkeys;
   }
   if (Number.isInteger(input.activeSlot)) {
     next.activeSlot = input.activeSlot;
@@ -759,6 +1065,10 @@ function handleSaveConfig(draft) {
   if (typeof input.alwaysOnTop === 'boolean') {
     next.alwaysOnTop = input.alwaysOnTop;
   }
+
+  const shortcuts = validateShortcutSet(next.slots, next.hotkeys);
+  if (!shortcuts.ok) return { ok: false, message: shortcuts.message };
+
   if (!next.slots.some((s) => s.slot === next.activeSlot)) {
     next.activeSlot = next.slots[0].slot;
   }
@@ -779,12 +1089,56 @@ function handleSaveConfig(draft) {
     });
 }
 
+/**
+ * Import a `/pair` code. Decoding happens here in main so the secret never
+ * reaches the renderer; only the opaque code travels over IPC.
+ */
+async function importSetup(rawCode) {
+  const parsed = parsePairCode(rawCode);
+  if (!parsed.ok) {
+    setStatus('error', parsed.message);
+    return { ok: false, message: parsed.message };
+  }
+
+  let next = applyPairCode(state.config, parsed.data);
+  let warning = '';
+  if (!validateShortcutSet(next.slots, next.hotkeys).ok) {
+    next = resetShortcuts(next);
+    warning = 'Atalhos conflitantes no código — atalhos redefinidos para o padrão.';
+  }
+  if (parsed.data.webhookUrl === null) {
+    warning = [warning, 'O código não trouxe webhook — cole a URL à mão.'].filter(Boolean).join(' ');
+  }
+
+  state.config = next;
+  try {
+    await saveConfig(next);
+  } catch (err) {
+    setStatus('error', `Não foi possível salvar: ${err.message}`);
+    return { ok: false, message: err.message };
+  }
+
+  applyAlwaysOnTop(next.alwaysOnTop);
+  registerShortcuts();
+  refreshTray();
+  // Never log the code or the secret.
+  console.log('imported setup code');
+  if (warning) {
+    setStatus('idle', `Setup importado. ${warning}`);
+  } else {
+    setStatus('ok', 'Setup importado');
+  }
+  return { ok: true, state: snapshot(), warning };
+}
+
 function registerIpc() {
   const { ipcMain } = electron;
 
   ipcMain.handle('config:get', () => snapshot());
 
   ipcMain.handle('config:save', (_event, draft) => handleSaveConfig(draft));
+
+  ipcMain.handle('pair:import', (_event, code) => importSetup(code));
 
   ipcMain.handle('slot:activate', (_event, slotNumber) => {
     const slot = state.config.slots.find((s) => s.slot === Number(slotNumber));
@@ -840,7 +1194,7 @@ function whenReady() {
     createTray();
     registerShortcuts();
     if (!isConfigured(state.config)) {
-      setStatus('idle', 'Não configurado: cole o webhook e o secret');
+      setStatus('idle', 'Não configurado: importe o código de setup ou cole webhook + secret');
     } else {
       setStatus('idle', 'Pronto — atalhos ativos');
     }
@@ -868,6 +1222,7 @@ if (electron) {
 
 module.exports = {
   DEFAULT_CONFIG,
+  DEFAULT_HOTKEYS,
   PALETTE,
   base64UrlEncode,
   base64UrlDecode,
@@ -876,6 +1231,14 @@ module.exports = {
   splitCommand,
   normalizeConfig,
   normalizeSlots,
+  normalizeHotkeys,
+  normalizeAccelerator,
+  acceleratorKey,
+  validateShortcutSet,
+  defaultAccelerator,
+  parsePairCode,
+  applyPairCode,
+  resetShortcuts,
   clampName,
   pickColor,
   isHexColor,

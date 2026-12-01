@@ -20,9 +20,15 @@ contextBridge.exposeInMainWorld('gm', {
 
   /**
    * Persist a draft. Only the fields present are applied:
-   * { webhookUrl?, secret?, clearSecret?, slots?, activeSlot?, alwaysOnTop? }
+   * { webhookUrl?, secret?, clearSecret?, slots?, activeSlot?, alwaysOnTop?, hotkeys? }
    */
   saveConfig: (draft) => ipcRenderer.invoke('config:save', draft),
+
+  /**
+   * Import an `ocrpair:<base64url>` setup code. Decoding + secret handling
+   * stay in the main process; the renderer only forwards the opaque string.
+   */
+  importPairCode: (code) => ipcRenderer.invoke('pair:import', code),
 
   activateSlot: (slotNumber) => ipcRenderer.invoke('slot:activate', slotNumber),
 

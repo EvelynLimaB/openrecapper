@@ -24,11 +24,21 @@ const els = {
   lastLabel: document.getElementById('lastLabel'),
   status: document.getElementById('status'),
   shortcutWarn: document.getElementById('shortcutWarn'),
+  setupCode: document.getElementById('setupCode'),
+  setupImport: document.getElementById('setupImport'),
+  dmUser: document.getElementById('dmUser'),
   webhookUrl: document.getElementById('webhookUrl'),
   secret: document.getElementById('secret'),
   alwaysOnTop: document.getElementById('alwaysOnTop'),
   saveConfig: document.getElementById('saveConfig'),
   configMsg: document.getElementById('configMsg'),
+  hotkeyDm: document.getElementById('hotkeyDm'),
+  hotkeyNpc: document.getElementById('hotkeyNpc'),
+  hotkeyResend: document.getElementById('hotkeyResend'),
+  footDm: document.getElementById('footDm'),
+  footSlots: document.getElementById('footSlots'),
+  footNpc: document.getElementById('footNpc'),
+  footResend: document.getElementById('footResend'),
   roster: document.getElementById('roster'),
   addSlot: document.getElementById('addSlot'),
   resend: null,
@@ -61,7 +71,13 @@ function statusText(kind, message) {
 function setConfigMsg(message, tone) {
   els.configMsg.textContent = message || '';
   els.configMsg.style.color =
-    tone === 'error' ? 'var(--err)' : tone === 'ok' ? 'var(--ok)' : 'var(--muted)';
+    tone === 'error'
+      ? 'var(--err)'
+      : tone === 'warn'
+        ? 'var(--warn)'
+        : tone === 'ok'
+          ? 'var(--ok)'
+          : 'var(--muted)';
 }
 
 function slotLabel(slotNumber) {
@@ -106,6 +122,27 @@ function renderConfig() {
   if (document.activeElement !== els.alwaysOnTop) {
     els.alwaysOnTop.checked = Boolean(state.alwaysOnTop);
   }
+
+  const hotkeys = state.hotkeys || {};
+  const pairs = [
+    [els.hotkeyDm, hotkeys.dm],
+    [els.hotkeyNpc, hotkeys.npc],
+    [els.hotkeyResend, hotkeys.resend],
+  ];
+  for (const [input, value] of pairs) {
+    if (document.activeElement !== input) input.value = value || '';
+  }
+
+  els.dmUser.textContent = state.dmUserId
+    ? `DM no servidor: <@${state.dmUserId}>`
+    : 'DM no servidor: não definido';
+
+  els.footDm.textContent = hotkeys.dm || '—';
+  els.footNpc.textContent = hotkeys.npc || '—';
+  els.footResend.textContent = hotkeys.resend || '—';
+  const slots = state.slots || [];
+  els.footSlots.textContent =
+    slots.length > 1 ? `${slots[0].accelerator}…` : slots[0] ? slots[0].accelerator : '—';
 }
 
 function buildSlotRow(slot) {
@@ -175,7 +212,37 @@ function buildSlotRow(slot) {
     persist({ slots }, 'Slot removido');
   });
 
-  item.append(key, swatch, name, activate, remove);
+  const main = document.createElement('div');
+  main.className = 'slot-main';
+  main.append(key, swatch, name, activate, remove);
+
+  const shortcut = document.createElement('div');
+  shortcut.className = 'slot-shortcut';
+  const shortcutLabel = document.createElement('span');
+  shortcutLabel.textContent = 'atalho';
+  const accel = document.createElement('input');
+  accel.type = 'text';
+  accel.className = 'accel';
+  accel.value = slot.accelerator || '';
+  accel.maxLength = 64;
+  accel.spellcheck = false;
+  accel.setAttribute('aria-label', `Atalho do slot ${slot.slot}`);
+  accel.title = 'Control, Alt, Shift ou Command + uma tecla';
+  accel.addEventListener('change', () => {
+    const value = accel.value.trim();
+    const slots = state.slots.map((s) =>
+      s.slot === slot.slot ? { ...s, accelerator: value } : s,
+    );
+    persist({ slots }, `Atalho do slot ${slot.slot} salvo`);
+  });
+  accel.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      accel.blur();
+    }
+  });
+  shortcut.append(shortcutLabel, accel);
+  item.append(main, shortcut);
   return item;
 }
 
@@ -236,6 +303,11 @@ async function saveSettings() {
   const draft = {
     webhookUrl: els.webhookUrl.value.trim(),
     alwaysOnTop: els.alwaysOnTop.checked,
+    hotkeys: {
+      dm: els.hotkeyDm.value.trim(),
+      npc: els.hotkeyNpc.value.trim(),
+      resend: els.hotkeyResend.value.trim(),
+    },
   };
   const secret = els.secret.value;
   if (secret.length > 0) draft.secret = secret;
@@ -245,6 +317,38 @@ async function saveSettings() {
     await persist(draft, 'Configuração salva');
   } finally {
     els.saveConfig.disabled = false;
+  }
+}
+
+/** The code is decoded in main; the renderer only forwards the string. */
+async function importSetup() {
+  const code = els.setupCode.value.trim();
+  if (!code) {
+    setConfigMsg('Cole o código de setup gerado pelo /pair', 'error');
+    els.setupCode.focus();
+    return;
+  }
+  els.setupImport.disabled = true;
+  setConfigMsg('Importando setup…');
+  try {
+    const result = await api.importPairCode(code);
+    if (result && result.ok && result.state) {
+      state = result.state;
+      rosterSignature = '';
+      render();
+      els.setupCode.value = '';
+      if (result.warning) {
+        setConfigMsg(`Setup importado. ${result.warning}`, 'warn');
+      } else {
+        setConfigMsg('Setup importado', 'ok');
+      }
+    } else {
+      setConfigMsg((result && result.message) || 'Falha ao importar o setup', 'error');
+    }
+  } catch (err) {
+    setConfigMsg(`Erro ao importar: ${err.message}`, 'error');
+  } finally {
+    els.setupImport.disabled = false;
   }
 }
 
@@ -349,6 +453,13 @@ function buildResendButton() {
 function wire() {
   buildResendButton();
   els.saveConfig.addEventListener('click', saveSettings);
+  els.setupImport.addEventListener('click', importSetup);
+  els.setupCode.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      importSetup();
+    }
+  });
   els.alwaysOnTop.addEventListener('change', () => {
     persist({ alwaysOnTop: els.alwaysOnTop.checked }, 'Preferência salva');
   });

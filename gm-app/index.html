@@ -205,8 +205,8 @@
       }
       li.slot {
         display: flex;
-        align-items: center;
-        gap: 7px;
+        flex-direction: column;
+        gap: 5px;
         padding: 5px 6px;
         border-radius: 7px;
         background: var(--panel-2);
@@ -215,6 +215,31 @@
       li.slot.active {
         border-color: rgba(79, 156, 240, 0.55);
         background: rgba(79, 156, 240, 0.1);
+      }
+      .slot-main {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+      }
+      .slot-shortcut {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+      }
+      .slot-shortcut > span {
+        font-size: 9.5px;
+        text-transform: uppercase;
+        letter-spacing: 0.08em;
+        color: var(--muted);
+        flex: 0 0 auto;
+      }
+      li.slot input.accel {
+        flex: 1;
+        min-width: 0;
+        padding: 2px 6px;
+        background: #17181c;
+        font-family: "Cascadia Mono", Consolas, monospace;
+        font-size: 11px;
       }
       .key {
         font-family: "Cascadia Mono", Consolas, monospace;
@@ -242,6 +267,21 @@
         color: var(--muted);
         font-size: 12px;
         padding: 2px 0;
+      }
+      .note {
+        margin: 0 0 8px;
+        font-size: 10.5px;
+        line-height: 1.45;
+        color: var(--muted);
+      }
+      .note b {
+        color: #cfd4dc;
+        font-weight: 600;
+      }
+      #dmUser {
+        margin-top: 6px;
+        font-size: 11px;
+        color: var(--muted);
       }
       footer {
         border-top: 1px solid var(--line);
@@ -313,6 +353,21 @@
 
     <main>
       <section class="panel">
+        <h2>Setup</h2>
+        <p class="note">
+          Rode <b>/pair</b> no Discord e cole o código gerado. Ele traz webhook, secret e o roster.
+        </p>
+        <label class="field" style="margin-bottom: 6px">
+          <span>Código de setup</span>
+          <input id="setupCode" type="text" spellcheck="false" autocomplete="off" placeholder="ocrpair:…" />
+        </label>
+        <div class="row between">
+          <span id="dmUser">DM no servidor: não definido</span>
+          <button id="setupImport" class="primary" type="button">Importar</button>
+        </div>
+      </section>
+
+      <section class="panel">
         <h2>Configuração</h2>
         <label class="field">
           <span>Webhook URL</span>
@@ -333,6 +388,25 @@
       </section>
 
       <section class="panel">
+        <h2>Atalhos</h2>
+        <p class="note">
+          Use <b>Control</b>, <b>Alt</b>, <b>Shift</b> ou <b>Command</b> mais uma tecla. Nada de repetir entre os atalhos.
+        </p>
+        <label class="field">
+          <span>DM</span>
+          <input id="hotkeyDm" type="text" spellcheck="false" autocomplete="off" placeholder="Control+Alt+0" />
+        </label>
+        <label class="field">
+          <span>Novo NPC</span>
+          <input id="hotkeyNpc" type="text" spellcheck="false" autocomplete="off" placeholder="Control+Alt+N" />
+        </label>
+        <label class="field" style="margin-bottom: 0">
+          <span>Reenviar último</span>
+          <input id="hotkeyResend" type="text" spellcheck="false" autocomplete="off" placeholder="Control+Alt+R" />
+        </label>
+      </section>
+
+      <section class="panel">
         <h2>Roster</h2>
         <ul id="roster"></ul>
         <div class="row between" style="margin-top: 9px">
@@ -343,8 +417,8 @@
     </main>
 
     <footer>
-      <div><b>Ctrl+Alt+0</b> DM &nbsp;·&nbsp; <b>Ctrl+Alt+1..9</b> slots</div>
-      <div><b>Ctrl+Alt+N</b> novo NPC &nbsp;·&nbsp; <b>Ctrl+Alt+R</b> reenviar último</div>
+      <div><b id="footDm">Control+Alt+0</b> DM &nbsp;·&nbsp; <b id="footSlots">Control+Alt+1..9</b> slots</div>
+      <div><b id="footNpc">Control+Alt+N</b> novo NPC &nbsp;·&nbsp; <b id="footResend">Control+Alt+R</b> reenviar último</div>
     </footer>
 
     <div id="npcOverlay" role="dialog" aria-modal="true" aria-labelledby="npcTitle">
