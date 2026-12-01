@@ -10,6 +10,7 @@ import { recordAccessCommand } from './commands/record-access';
 import { setSummaryChannelCommand } from './commands/set-summary-channel';
 import { dmCommand } from './commands/dm';
 import { openrecapperIssueCommand } from './commands/openrecapper-issue';
+import { pairCommand } from './commands/pair';
 import { WorkerManager } from './services/worker-manager';
 import { RecorderPool } from './services/recorder-pool';
 import { CharacterModeService } from './services/character-mode-service';
@@ -58,6 +59,7 @@ commands.set(recordAccessCommand.data.name, recordAccessCommand);
 commands.set(setSummaryChannelCommand.data.name, setSummaryChannelCommand);
 commands.set(dmCommand.data.name, dmCommand);
 commands.set(openrecapperIssueCommand.data.name, openrecapperIssueCommand);
+commands.set(pairCommand.data.name, pairCommand);
 
 setClient(client);
 

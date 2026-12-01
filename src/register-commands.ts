@@ -10,6 +10,7 @@ import { recordAccessCommand } from './commands/record-access';
 import { setSummaryChannelCommand } from './commands/set-summary-channel';
 import { dmCommand } from './commands/dm';
 import { openrecapperIssueCommand } from './commands/openrecapper-issue';
+import { pairCommand } from './commands/pair';
 
 validateConfig();
 
@@ -24,6 +25,7 @@ const commands = [
   setSummaryChannelCommand.data.toJSON(),
   dmCommand.data.toJSON(),
   openrecapperIssueCommand.data.toJSON(),
+  pairCommand.data.toJSON(),
 ];
 
 const rest = new REST({ version: '10' }).setToken(Config.DISCORD_TOKEN);
