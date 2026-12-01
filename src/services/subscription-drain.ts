@@ -20,6 +20,7 @@ export class SubscriptionDrain {
   private decoderEnded = false;
   private failure: string | null = null;
   private settled = false;
+  private reported = false;
   private resolveWait: ((outcome: DrainOutcome) => void) | null = null;
 
   constructor(
@@ -99,8 +100,10 @@ export class SubscriptionDrain {
 
     return new Promise<DrainOutcome>((resolve) => {
       const timer = setTimeout(() => {
+        this.failure = this.failure ?? `decoder drain timed out after ${timeoutMs}ms`;
+        this.settled = true;
         this.resolveWait = null;
-        resolve({ ok: false, error: `decoder drain timed out after ${timeoutMs}ms` });
+        resolve({ ok: false, error: this.failure });
       }, timeoutMs);
       if (typeof timer.unref === 'function') timer.unref();
 
@@ -109,5 +112,18 @@ export class SubscriptionDrain {
         resolve(outcome);
       };
     });
+  }
+
+  /**
+   * Returns the failure for this subscription exactly once. Used both when a
+   * subscription ends during the session and when stop() drains an active one,
+   * so the same error is never reported twice.
+   */
+  takeReport(): string | null {
+    if (this.reported) return null;
+    this.reported = true;
+
+    if (this.decoderEnded && this.failure === null) return null;
+    return this.failure ?? 'decoder did not reach end';
   }
 }

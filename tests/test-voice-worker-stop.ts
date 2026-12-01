@@ -82,6 +82,44 @@ function makeWorker(
   };
 }
 
+interface SubscriptionHandle {
+  opus: PassThrough;
+  decoder: PassThrough;
+  collected: () => Buffer;
+}
+
+/** Registers a real subscription through the worker's own release path. */
+function subscribe(
+  worker: VoiceWorker,
+  root: string,
+  userId: string,
+  sink: RecordingSink,
+): SubscriptionHandle {
+  const opus = new PassThrough({ objectMode: true });
+  const decoder = new PassThrough();
+  const chunks: Buffer[] = [];
+  const collector = new Writable({
+    write(chunk: Buffer, _encoding, callback) {
+      chunks.push(Buffer.from(chunk));
+      callback();
+    },
+  });
+  decoder.pipe(collector);
+
+  (worker as unknown as { sinks: Map<string, RecordingSink> }).sinks.set(userId, sink);
+  (worker as unknown as {
+    registerSubscription: (
+      userId: string,
+      filePath: string,
+      opusStream: PassThrough,
+      decoder: PassThrough,
+      sink: RecordingSink,
+    ) => void;
+  }).registerSubscription(userId, path.join(root, `${userId}.pcm`), opus, decoder, sink);
+
+  return { opus, decoder, collected: () => Buffer.concat(chunks) };
+}
+
 async function main(): Promise<void> {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ocr-stop-'));
 
@@ -195,6 +233,138 @@ async function main(): Promise<void> {
       const result = await worker.stop();
       assert(result.writeErrors.length === 1, 'sink failure not reported');
       assert(/disk gone/.test(result.writeErrors[0]), 'sink failure message missing');
+    }
+
+    // 9. Decoder error BEFORE stop() is preserved in StopResult.
+    {
+      const worker = new VoiceWorker({
+        guildId: 'g', channelId: 'c', outputDir: root, client: {} as never,
+        decoderDrainTimeoutMs: 100,
+      });
+      const sink = { close: async () => undefined, detach: () => undefined } as unknown as RecordingSink;
+      const sub = subscribe(worker, root, 'alice', sink);
+      sub.opus.write(Buffer.alloc(256, 1));
+      await new Promise((resolve) => setImmediate(resolve));
+      sub.decoder.destroy(new Error('early decoder error'));
+      await new Promise((resolve) => setImmediate(resolve));
+
+      const result = await worker.stop();
+      assert(
+        result.writeErrors.some((message) => /early decoder error/.test(message)),
+        `pre-stop decoder error lost: ${result.writeErrors.join(', ')}`,
+      );
+      assert(
+        result.writeErrors.filter((message) => /early decoder error/.test(message)).length === 1,
+        'pre-stop error reported more than once',
+      );
+    }
+
+    // 10. Decoder close before end, before stop(), is preserved.
+    {
+      const worker = new VoiceWorker({
+        guildId: 'g', channelId: 'c', outputDir: root, client: {} as never,
+        decoderDrainTimeoutMs: 100,
+      });
+      const sink = { close: async () => undefined, detach: () => undefined } as unknown as RecordingSink;
+      const sub = subscribe(worker, root, 'bob', sink);
+      sub.opus.write(Buffer.alloc(256, 2));
+      await new Promise((resolve) => setImmediate(resolve));
+      sub.decoder.destroy();
+      await new Promise((resolve) => setImmediate(resolve));
+
+      const result = await worker.stop();
+      assert(
+        result.writeErrors.some((message) => /closed before end|did not reach end/i.test(message)),
+        `pre-stop close lost: ${result.writeErrors.join(', ')}`,
+      );
+    }
+
+    // 11. Opus stream failure before stop() is preserved.
+    {
+      const worker = new VoiceWorker({
+        guildId: 'g', channelId: 'c', outputDir: root, client: {} as never,
+        decoderDrainTimeoutMs: 50,
+      });
+      const sink = { close: async () => undefined, detach: () => undefined } as unknown as RecordingSink;
+      const sub = subscribe(worker, root, 'carol', sink);
+      sub.opus.write(Buffer.alloc(256, 3));
+      sub.opus.destroy(new Error('opus boom'));
+      await new Promise((resolve) => setImmediate(resolve));
+
+      const result = await worker.stop();
+      assert(
+        result.writeErrors.some((message) => /opus boom/.test(message)),
+        `pre-stop opus error lost: ${result.writeErrors.join(', ')}`,
+      );
+    }
+
+    // 12. A second subscription after a failed one keeps the earlier error.
+    {
+      const worker = new VoiceWorker({
+        guildId: 'g', channelId: 'c', outputDir: root, client: {} as never,
+        decoderDrainTimeoutMs: 100,
+      });
+      const sink = { close: async () => undefined, detach: () => undefined } as unknown as RecordingSink;
+
+      const first = subscribe(worker, root, 'dave', sink);
+      first.opus.write(Buffer.alloc(128, 4));
+      await new Promise((resolve) => setImmediate(resolve));
+      first.decoder.destroy(new Error('first subscription failed'));
+      await new Promise((resolve) => setImmediate(resolve));
+
+      const second = subscribe(worker, root, 'dave', sink);
+      second.opus.write(Buffer.alloc(128, 5));
+      const ended = new Promise<void>((resolve) => second.opus.once('end', resolve));
+      second.opus.end();
+      await ended;
+
+      const result = await worker.stop();
+      const matches = result.writeErrors.filter((message) => /first subscription failed/.test(message));
+      assert(matches.length === 1, `earlier failure lost or duplicated: ${result.writeErrors.join(', ')}`);
+      assert(
+        !result.writeErrors.some((message) => /second|dave: decoder did not reach end/.test(message)),
+        `normal second subscription produced a false positive: ${result.writeErrors.join(', ')}`,
+      );
+    }
+
+    // 13. Multiple pre-stop failures are all reported, once each.
+    {
+      const worker = new VoiceWorker({
+        guildId: 'g', channelId: 'c', outputDir: root, client: {} as never,
+        decoderDrainTimeoutMs: 100,
+      });
+      const sink = { close: async () => undefined, detach: () => undefined } as unknown as RecordingSink;
+
+      const a = subscribe(worker, root, 'erin', sink);
+      const b = subscribe(worker, root, 'frank', sink);
+      a.opus.write(Buffer.alloc(64, 1));
+      b.opus.write(Buffer.alloc(64, 2));
+      await new Promise((resolve) => setImmediate(resolve));
+      a.decoder.destroy(new Error('erin failed'));
+      b.decoder.destroy(new Error('frank failed'));
+      await new Promise((resolve) => setImmediate(resolve));
+
+      const result = await worker.stop();
+      assert(result.writeErrors.some((message) => /erin failed/.test(message)), 'erin lost');
+      assert(result.writeErrors.some((message) => /frank failed/.test(message)), 'frank lost');
+    }
+
+    // 14. Normal subscription ending before stop() produces no false positive.
+    {
+      const worker = new VoiceWorker({
+        guildId: 'g', channelId: 'c', outputDir: root, client: {} as never,
+        decoderDrainTimeoutMs: 100,
+      });
+      const sink = { close: async () => undefined, detach: () => undefined } as unknown as RecordingSink;
+      const sub = subscribe(worker, root, 'gina', sink);
+      sub.opus.write(Buffer.alloc(128, 6));
+      const ended = new Promise<void>((resolve) => sub.opus.once('end', resolve));
+      sub.opus.end();
+      await ended;
+
+      const result = await worker.stop();
+      assert(result.writeErrors.length === 0, `normal subscription reported errors: ${result.writeErrors.join(', ')}`);
+      assert(sub.collected().length === 128, 'normal subscription bytes lost');
     }
 
     console.log('✅ voice worker stop: real-stream drain, EOF, premature close, error, timeout, single-flight');

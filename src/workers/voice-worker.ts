@@ -61,6 +61,9 @@ export class VoiceWorker {
   // One persistent sink (file handle + silence filler) per speaker. Opus
   // subscriptions reconnect after silence; the sink must not.
   private sinks: Map<string, RecordingSink> = new Map();
+  // Failures from subscriptions that ended before stop(). They must survive
+  // the map removal so StopResult can report them.
+  private endedSubscriptionErrors: string[] = [];
   // Set synchronously by stop(), before any await, so a late speaking.start
   // cannot create a new subscription while the session is being torn down.
   private stopping = false;
@@ -381,13 +384,36 @@ export class VoiceWorker {
       }
     });
 
+    this.registerSubscription(userId, filePath, opusStream, decoder, sink);
+
+    // NOTE: userFirstStart is recorded on the first actual audio packet (see the
+    // opusStream 'data' handler above), not here, so that pre-subscribed users
+    // who are not yet speaking get an accurate start offset. Reconnections after
+    // a silence timeout keep the original first-start (guarded by .has()).
+    if (this.userFirstStart.has(userId)) {
+      console.log(
+        `[VoiceWorker] Resumed recording user ${userId} (stream reconnected after silence)`
+      );
+    }
+  }
+
+  /**
+   * Wires one Opus subscription to the persistent sink. Kept separate so the
+   * release path can record drain failures even when the subscription ends
+   * long before stop().
+   */
+  private registerSubscription(
+    userId: string,
+    filePath: string,
+    opusStream: Readable & { push: (chunk: unknown) => boolean },
+    decoder: OpusDecodingStream,
+    sink: RecordingSink,
+  ): void {
     opusStream.pipe(decoder);
 
-    // The drain ends the subscription with EOF (after the receiver stops
-    // pushing) and waits for the decoder to consume every accepted packet.
     const subscriptions = this.receiver?.subscriptions;
     const drain = new SubscriptionDrain(
-      opusStream as unknown as Readable & { push: (chunk: unknown) => boolean },
+      opusStream,
       decoder,
       subscriptions ? () => { subscriptions.delete(userId); } : undefined,
     );
@@ -396,6 +422,15 @@ export class VoiceWorker {
     const releaseSubscription = () => {
       if (released) return; // idempotent across end/close/error
       released = true;
+
+      // takeReport() is idempotent per subscription: the same failure cannot
+      // be recorded both here and in stop().
+      const report = drain.takeReport();
+      if (report) {
+        const message = `user ${userId}: ${report}`;
+        this.endedSubscriptionErrors.push(message);
+        console.error(`[VoiceWorker] Audio drain failed (subscription ended): ${message}`);
+      }
 
       const entry = this.userStreams.get(userId);
       if (entry && entry.decoder === decoder) {
@@ -416,13 +451,10 @@ export class VoiceWorker {
         `[VoiceWorker] Opus stream ended for user ${userId} (will re-subscribe on next speech)`
       );
 
-      // Close the Deepgram WS for this user so it doesn't timeout.
       if (this.options.liveTranscription) {
         this.options.liveTranscription.closeStreamForUser(userId);
       }
     });
-
-    const now = Date.now();
 
     this.userStreams.set(userId, {
       filePath,
@@ -430,18 +462,8 @@ export class VoiceWorker {
       decoder,
       drain,
       userId,
-      startedAt: now,
+      startedAt: Date.now(),
     });
-
-    // NOTE: userFirstStart is recorded on the first actual audio packet (see the
-    // opusStream 'data' handler above), not here, so that pre-subscribed users
-    // who are not yet speaking get an accurate start offset. Reconnections after
-    // a silence timeout keep the original first-start (guarded by .has()).
-    if (this.userFirstStart.has(userId)) {
-      console.log(
-        `[VoiceWorker] Resumed recording user ${userId} (stream reconnected after silence)`
-      );
-    }
   }
 
   stop(): Promise<StopResult> {
@@ -467,12 +489,17 @@ export class VoiceWorker {
 
     await Promise.all(
       entries.map(async (entry) => {
-        const outcome = await entry.drain.wait(DECODER_DRAIN_TIMEOUT_MS);
-        if (!outcome.ok) {
-          const message = `user ${entry.userId}: ${outcome.error ?? 'decoder did not drain'}`;
+        await entry.drain.wait(DECODER_DRAIN_TIMEOUT_MS);
+
+        // Only the first caller gets the report; releaseSubscription may have
+        // already consumed it when the subscription ended during the session.
+        const report = entry.drain.takeReport();
+        if (report) {
+          const message = `user ${entry.userId}: ${report}`;
           drainErrors.push(message);
           console.error(`[VoiceWorker] Audio drain failed: ${message}`);
         }
+
         if (!entry.decoder.readableEnded) {
           try { entry.decoder.destroy(); } catch { /* already gone */ }
         }
@@ -483,14 +510,17 @@ export class VoiceWorker {
     const closeResults = await Promise.allSettled(
       Array.from(this.sinks.values()).map((sink) => sink.close()),
     );
-    const writeErrors = [
-      ...drainErrors,
-      ...closeResults
-        .filter((result): result is PromiseRejectedResult => result.status === 'rejected')
-        .map((result) =>
-          result.reason instanceof Error ? result.reason.message : String(result.reason),
-        ),
-    ];
+    const writeErrors = Array.from(
+      new Set([
+        ...this.endedSubscriptionErrors,
+        ...drainErrors,
+        ...closeResults
+          .filter((result): result is PromiseRejectedResult => result.status === 'rejected')
+          .map((result) =>
+            result.reason instanceof Error ? result.reason.message : String(result.reason),
+          ),
+      ]),
+    );
 
     for (const message of writeErrors) {
       console.error(`[VoiceWorker] PCM flush failed: ${message}`);
@@ -517,6 +547,7 @@ export class VoiceWorker {
     this.userStreams.clear();
     this.userFirstStart.clear();
     this.sinks.clear();
+    this.endedSubscriptionErrors = [];
     this.speaking.clear();
 
     return {
