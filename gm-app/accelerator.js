@@ -1,0 +1,266 @@
+/**
+ * Accelerator helpers shared by the Electron main process and the sandboxed
+ * renderer. Pure JavaScript: no Node, no DOM, no Electron. Loaded with
+ * `require()` in Node and as a classic <script> in the browser, where it
+ * defines `window.Accelerator`.
+ *
+ * Canonical form is what Electron's `globalShortcut` expects:
+ * modifiers in the order Control, Alt, Shift, Super, then the key.
+ */
+(function (root, factory) {
+  if (typeof module === 'object' && module.exports) module.exports = factory();
+  else root.Accelerator = factory();
+})(typeof self !== 'undefined' ? self : this, function () {
+  'use strict';
+
+  const MAX_ACCELERATOR_LENGTH = 64;
+
+  const MODIFIER_ORDER = ['Control', 'Alt', 'Shift', 'Super'];
+
+  const MODIFIER_ALIASES = new Map([
+    ['control', 'Control'],
+    ['ctrl', 'Control'],
+    ['ctl', 'Control'],
+    ['alt', 'Alt'],
+    ['option', 'Alt'],
+    ['opt', 'Alt'],
+    ['shift', 'Shift'],
+    ['command', 'Super'],
+    ['cmd', 'Super'],
+    ['super', 'Super'],
+    ['meta', 'Super'],
+    ['win', 'Super'],
+  ]);
+
+  /** `event.key` values that are modifiers only: keep capturing. */
+  const MODIFIER_KEYS = new Set([
+    'control',
+    'alt',
+    'shift',
+    'meta',
+    'os',
+    'super',
+    'hyper',
+    'altgraph',
+    'fn',
+  ]);
+
+  /** Text token -> canonical key name (case-insensitive). */
+  const KEY_ALIASES = new Map([
+    ['arrowup', 'Up'],
+    ['up', 'Up'],
+    ['arrowdown', 'Down'],
+    ['down', 'Down'],
+    ['arrowleft', 'Left'],
+    ['left', 'Left'],
+    ['arrowright', 'Right'],
+    ['right', 'Right'],
+    ['space', 'Space'],
+    ['spacebar', 'Space'],
+    ['enter', 'Enter'],
+    ['return', 'Enter'],
+    ['tab', 'Tab'],
+    ['home', 'Home'],
+    ['end', 'End'],
+    ['pageup', 'PageUp'],
+    ['pgup', 'PageUp'],
+    ['pagedown', 'PageDown'],
+    ['pgdn', 'PageDown'],
+    ['insert', 'Insert'],
+    ['ins', 'Insert'],
+    ['delete', 'Delete'],
+    ['del', 'Delete'],
+    ['backspace', 'Backspace'],
+    ['plus', 'Plus'],
+  ]);
+
+  /** `event.key` -> canonical key name for keys with a long name. */
+  const EVENT_KEY_NAMES = {
+    ArrowUp: 'Up',
+    ArrowDown: 'Down',
+    ArrowLeft: 'Left',
+    ArrowRight: 'Right',
+    Spacebar: 'Space',
+    Enter: 'Enter',
+    Tab: 'Tab',
+    Home: 'Home',
+    End: 'End',
+    PageUp: 'PageUp',
+    PageDown: 'PageDown',
+    Insert: 'Insert',
+    Delete: 'Delete',
+    Backspace: 'Backspace',
+    '+': 'Plus',
+  };
+
+  /** `event.code` -> canonical key name, used when `key` is ambiguous. */
+  const CODE_NAMES = {
+    ArrowUp: 'Up',
+    ArrowDown: 'Down',
+    ArrowLeft: 'Left',
+    ArrowRight: 'Right',
+    Space: 'Space',
+    NumpadEnter: 'Enter',
+    Tab: 'Tab',
+    Home: 'Home',
+    End: 'End',
+    PageUp: 'PageUp',
+    PageDown: 'PageDown',
+    Insert: 'Insert',
+    Delete: 'Delete',
+    Backspace: 'Backspace',
+    NumpadAdd: 'Plus',
+    NumpadSubtract: 'num-',
+    Escape: 'CANCEL',
+  };
+
+  function isFunctionKey(name) {
+    return typeof name === 'string' && /^F([1-9]|1[0-9]|2[0-4])$/.test(name);
+  }
+
+  /** Canonicalise one key token coming from a written accelerator. */
+  function canonicalKeyName(token) {
+    const lower = String(token).toLowerCase();
+    if (KEY_ALIASES.has(lower)) return KEY_ALIASES.get(lower);
+    if (/^[a-z]$/i.test(token)) return token.toUpperCase();
+    if (/^f([1-9]|1[0-9]|2[0-4])$/i.test(token)) return token.toUpperCase();
+    if (/^num[0-9]$/i.test(token)) return `num${token.slice(3)}`;
+    if (/^[0-9]$/.test(token)) return token;
+    return token;
+  }
+
+  /**
+   * Resolve the physical key of a keyboard event. Returns null for dead keys,
+   * IME composition and anything we cannot name.
+   */
+  function keyFromEvent(key, code) {
+    const hasKey = typeof key === 'string' && key.length > 0;
+    const hasCode = typeof code === 'string' && code.length > 0;
+
+    if (hasKey) {
+      if (key === 'Dead' || key === 'Process' || key === 'Unidentified') return null;
+      if (/^F([1-9]|1[0-9]|2[0-4])$/i.test(key)) return key.toUpperCase();
+      if (key.length === 1 && /[a-z]/i.test(key)) return key.toUpperCase();
+      if (key.length === 1 && /[0-9]/.test(key)) {
+        return /^Numpad/.test(code || '') ? `num${key}` : key;
+      }
+      if (key === ' ') return 'Space';
+      if (EVENT_KEY_NAMES[key]) return EVENT_KEY_NAMES[key];
+    }
+
+    if (hasCode) {
+      let match = /^Key([A-Z])$/.exec(code);
+      if (match) return match[1];
+      match = /^Digit([0-9])$/.exec(code);
+      if (match) return match[1];
+      match = /^Numpad([0-9])$/.exec(code);
+      if (match) return `num${match[1]}`;
+      if (/^F([1-9]|1[0-9]|2[0-4])$/.test(code)) return code;
+      if (CODE_NAMES[code]) return CODE_NAMES[code];
+    }
+
+    if (hasKey && key.length === 1 && key.trim() !== '') return key;
+    return null;
+  }
+
+  /**
+   * Build the canonical accelerator for a keydown event, game style.
+   *
+   * @param {{key?: string, code?: string, ctrlKey?: boolean, altKey?: boolean,
+   *          shiftKey?: boolean, metaKey?: boolean}} event
+   * @returns {string|null} `null` = keep capturing (modifier, invalid or dead
+   *   key), `'CANCEL'` = Escape, `''` = disable the shortcut, otherwise the
+   *   accelerator.
+   */
+  function acceleratorFromEvent(event) {
+    if (!event || typeof event !== 'object') return null;
+
+    const key = event.key;
+    const code = event.code;
+
+    if (typeof key === 'string') {
+      if (MODIFIER_KEYS.has(key.toLowerCase())) return null;
+      if (key === 'Escape' || key === 'Esc') return 'CANCEL';
+      if (key === 'Backspace' || key === 'Delete' || key === 'Del') return '';
+    }
+
+    const name = keyFromEvent(key, code);
+    if (!name) return null;
+
+    const modifiers = [];
+    if (event.ctrlKey) modifiers.push('Control');
+    if (event.altKey) modifiers.push('Alt');
+    if (event.shiftKey) modifiers.push('Shift');
+    if (event.metaKey) modifiers.push('Super');
+
+    // A lone key is only a shortcut for F1..F24; everything else keeps
+    // capturing until the user presses a real combination.
+    if (modifiers.length === 0 && !isFunctionKey(name)) return null;
+
+    return [...modifiers, name].join('+');
+  }
+
+  /**
+   * Parse a written accelerator into its canonical form.
+   * @param {unknown} value
+   * @returns {{ok: true, accelerator: string} | {ok: false, message: string}}
+   */
+  function parseAccelerator(value) {
+    if (typeof value !== 'string') return { ok: false, message: 'atalho vazio' };
+    const trimmed = value.trim();
+    if (!trimmed) return { ok: false, message: 'atalho vazio' };
+    if (trimmed.length > MAX_ACCELERATOR_LENGTH) {
+      return { ok: false, message: 'atalho longo demais' };
+    }
+
+    const parts = trimmed.split('+');
+    if (parts.some((part) => part.trim() === '')) {
+      return { ok: false, message: 'atalho inválido (ex.: Control+Alt+1)' };
+    }
+
+    const keyToken = parts[parts.length - 1].trim();
+    const modifiers = [];
+    for (const part of parts.slice(0, -1)) {
+      const canonical = MODIFIER_ALIASES.get(part.trim().toLowerCase());
+      if (!canonical) return { ok: false, message: `modificador desconhecido: ${part.trim()}` };
+      if (!modifiers.includes(canonical)) modifiers.push(canonical);
+    }
+
+    if (MODIFIER_ALIASES.has(keyToken.toLowerCase())) {
+      return { ok: false, message: 'falta a tecla final do atalho' };
+    }
+
+    const name = canonicalKeyName(keyToken);
+    if (modifiers.length === 0 && !isFunctionKey(name)) {
+      return {
+        ok: false,
+        message: 'precisa de ao menos um modificador (Control, Alt, Shift ou Command)',
+      };
+    }
+
+    modifiers.sort((a, b) => MODIFIER_ORDER.indexOf(a) - MODIFIER_ORDER.indexOf(b));
+    return { ok: true, accelerator: [...modifiers, name].join('+') };
+  }
+
+  /** Canonical accelerator, or the trimmed original when it cannot be parsed. */
+  function normalizeAccelerator(value) {
+    const parsed = parseAccelerator(value);
+    if (parsed.ok) return parsed.accelerator;
+    return String(value == null ? '' : value).trim();
+  }
+
+  /** True for a non-empty accelerator with a modifier or a lone F1..F24. */
+  function isValidAccelerator(value) {
+    return parseAccelerator(value).ok;
+  }
+
+  return {
+    acceleratorFromEvent,
+    parseAccelerator,
+    normalizeAccelerator,
+    isValidAccelerator,
+    canonicalKeyName,
+    isFunctionKey,
+    MODIFIER_ORDER,
+  };
+});

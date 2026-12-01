@@ -143,7 +143,7 @@ test('7. valida atalho (aceita, vazio, sem modificador, duplicata)', () => {
   assert.strictEqual(normalizeAccelerator('   ').ok, false);
   assert.strictEqual(normalizeAccelerator('1').ok, false);
   assert.match(normalizeAccelerator('1').message, /modificador/);
-  assert.strictEqual(normalizeAccelerator('F5').ok, false);
+  assert.strictEqual(normalizeAccelerator('F5').ok, true);
   assert.strictEqual(normalizeAccelerator('Hyper+1').ok, false);
   assert.strictEqual(normalizeAccelerator('Control+').ok, false);
 

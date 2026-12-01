@@ -19,6 +19,7 @@ const zlib = require('node:zlib');
 const crypto = require('node:crypto');
 const https = require('node:https');
 const http = require('node:http');
+const Accelerator = require('./accelerator.js');
 
 /**
  * Electron is required lazily: when this file is loaded by plain `node`
@@ -37,7 +38,6 @@ const SEND_TIMEOUT_MS = 8000;
 const MAX_SLOTS = 9;
 const MAX_NAME_LENGTH = 80;
 const MAX_STATUS_LENGTH = 300;
-const MAX_ACCELERATOR_LENGTH = 64;
 
 /** Default hotkeys, also used as the migration target for old configs. */
 const DEFAULT_HOTKEYS = {
@@ -146,61 +146,14 @@ function clampName(value) {
 // Hotkey accelerators (pure): parse, canonicalise, compare
 // ---------------------------------------------------------------------------
 
-const MODIFIER_ALIASES = new Map([
-  ['control', 'Control'],
-  ['ctrl', 'Control'],
-  ['ctl', 'Control'],
-  ['alt', 'Alt'],
-  ['option', 'Alt'],
-  ['opt', 'Alt'],
-  ['shift', 'Shift'],
-  ['command', 'Super'],
-  ['cmd', 'Super'],
-  ['super', 'Super'],
-  ['meta', 'Super'],
-  ['win', 'Super'],
-]);
-
-const MODIFIER_ORDER = ['Control', 'Alt', 'Shift', 'Super'];
-
 /**
  * Validate one accelerator (`Control+Alt+1`) and return its canonical form.
- * Canonicalising keeps the duplicate check simple and case-insensitive.
+ * The rules live in `accelerator.js`, shared with the renderer capture UI.
  * @param {unknown} value
  * @returns {{ok: true, accelerator: string} | {ok: false, message: string}}
  */
 function normalizeAccelerator(value) {
-  if (typeof value !== 'string') return { ok: false, message: 'atalho vazio' };
-  const trimmed = value.trim();
-  if (!trimmed) return { ok: false, message: 'atalho vazio' };
-  if (trimmed.length > MAX_ACCELERATOR_LENGTH) {
-    return { ok: false, message: 'atalho longo demais' };
-  }
-  const parts = trimmed.split('+');
-  if (parts.some((part) => part.trim() === '')) {
-    return { ok: false, message: 'atalho inválido (ex.: Control+Alt+1)' };
-  }
-
-  const keyToken = parts[parts.length - 1].trim();
-  const modifiers = [];
-  for (const part of parts.slice(0, -1)) {
-    const canonical = MODIFIER_ALIASES.get(part.trim().toLowerCase());
-    if (!canonical) return { ok: false, message: `modificador desconhecido: ${part.trim()}` };
-    if (!modifiers.includes(canonical)) modifiers.push(canonical);
-  }
-  if (modifiers.length === 0) {
-    return { ok: false, message: 'precisa de ao menos um modificador (Control, Alt, Shift ou Command)' };
-  }
-  if (MODIFIER_ALIASES.has(keyToken.toLowerCase())) {
-    return { ok: false, message: 'falta a tecla final do atalho' };
-  }
-
-  let prettyKey = keyToken;
-  if (/^[a-z0-9]$/i.test(keyToken)) prettyKey = keyToken.toUpperCase();
-  else if (/^f([1-9]|1\d|2[0-4])$/i.test(keyToken)) prettyKey = keyToken.toUpperCase();
-
-  modifiers.sort((a, b) => MODIFIER_ORDER.indexOf(a) - MODIFIER_ORDER.indexOf(b));
-  return { ok: true, accelerator: [...modifiers, prettyKey].join('+') };
+  return Accelerator.parseAccelerator(value);
 }
 
 /** Comparison key for duplicate detection (case-insensitive). */
@@ -221,7 +174,7 @@ function validateShortcutSet(slots, hotkeys) {
   for (const slot of slots || []) {
     entries.push({
       label: `slot ${slot.slot} (${slot.name})`,
-      accelerator: slot.accelerator || defaultAccelerator(slot.slot),
+      accelerator: slot.accelerator === '' ? '' : slot.accelerator || defaultAccelerator(slot.slot),
     });
   }
   for (const name of Object.keys(DEFAULT_HOTKEYS)) {
@@ -230,6 +183,8 @@ function validateShortcutSet(slots, hotkeys) {
 
   const seen = new Map();
   for (const entry of entries) {
+    // '' means "desativado" and never clashes with anything.
+    if (entry.accelerator === '') continue;
     const check = normalizeAccelerator(entry.accelerator);
     if (!check.ok) return { ok: false, message: `${entry.label}: ${check.message}` };
     const key = acceleratorKey(check.accelerator);
@@ -257,7 +212,10 @@ function normalizeSlots(input) {
     if (seen.has(slot)) continue;
     const name = clampName(raw.name);
     if (!name) continue;
-    const accelerator = normalizeAccelerator(raw.accelerator);
+    const accelerator =
+      raw.accelerator === ''
+        ? { ok: true, accelerator: '' }
+        : normalizeAccelerator(raw.accelerator);
     seen.add(slot);
     slots.push({
       slot,
@@ -275,7 +233,10 @@ function normalizeHotkeys(raw) {
   const source = raw && typeof raw === 'object' ? raw : {};
   const hotkeys = {};
   for (const name of Object.keys(DEFAULT_HOTKEYS)) {
-    const parsed = normalizeAccelerator(source[name]);
+    const parsed =
+      source[name] === ''
+        ? { ok: true, accelerator: '' }
+        : normalizeAccelerator(source[name]);
     hotkeys[name] = parsed.ok ? parsed.accelerator : DEFAULT_HOTKEYS[name];
   }
   return hotkeys;
@@ -974,6 +935,8 @@ function registerShortcuts() {
   // A failing register() never aborts the loop: the remaining shortcuts are
   // still registered and the failures are surfaced in the window.
   const register = (accelerator, label, handler) => {
+    // '' = atalho desativado pelo usuário: nothing to register.
+    if (!accelerator) return;
     try {
       const ok = globalShortcut.register(accelerator, handler);
       if (!ok) failures.push(`${label} (${accelerator})`);
@@ -1038,6 +1001,7 @@ function handleSaveConfig(draft) {
     for (const raw of input.slots) {
       if (!raw || typeof raw !== 'object') continue;
       if (!Object.prototype.hasOwnProperty.call(raw, 'accelerator')) continue;
+      if (raw.accelerator === '') continue;
       const check = normalizeAccelerator(raw.accelerator);
       if (!check.ok) {
         return { ok: false, message: `Atalho do slot ${raw.slot}: ${check.message}` };
@@ -1051,6 +1015,10 @@ function handleSaveConfig(draft) {
     const hotkeys = { ...next.hotkeys };
     for (const name of Object.keys(DEFAULT_HOTKEYS)) {
       if (!Object.prototype.hasOwnProperty.call(input.hotkeys, name)) continue;
+      if (input.hotkeys[name] === '') {
+        hotkeys[name] = '';
+        continue;
+      }
       const check = normalizeAccelerator(input.hotkeys[name]);
       if (!check.ok) {
         return { ok: false, message: `Atalho ${HOTKEY_LABELS[name] || name}: ${check.message}` };

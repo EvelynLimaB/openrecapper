@@ -110,11 +110,13 @@
         letter-spacing: 0.1em;
         color: var(--muted);
       }
-      label.field {
+      label.field,
+      .field {
         display: block;
         margin-bottom: 8px;
       }
-      label.field span {
+      label.field span,
+      .field > span {
         display: block;
         font-size: 11px;
         color: var(--muted);
@@ -233,13 +235,44 @@
         color: var(--muted);
         flex: 0 0 auto;
       }
-      li.slot input.accel {
+      .shortcut {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        flex-wrap: wrap;
         flex: 1;
         min-width: 0;
-        padding: 2px 6px;
+      }
+      .shortcut > kbd {
+        min-width: 96px;
+        padding: 4px 8px;
+        border-radius: 5px;
+        border: 1px solid var(--line);
         background: #17181c;
+        color: var(--text);
         font-family: "Cascadia Mono", Consolas, monospace;
         font-size: 11px;
+        line-height: 1.3;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .shortcut > kbd.empty {
+        color: var(--muted);
+      }
+      .shortcut.capturing > kbd {
+        border-color: var(--accent);
+        color: var(--accent);
+        box-shadow: 0 0 0 2px rgba(79, 156, 240, 0.18);
+      }
+      .shortcut .capture-status {
+        flex-basis: 100%;
+        min-height: 0;
+        font-size: 10.5px;
+        color: var(--muted);
+      }
+      .shortcut .capture-status.error {
+        color: var(--err);
       }
       .key {
         font-family: "Cascadia Mono", Consolas, monospace;
@@ -390,20 +423,25 @@
       <section class="panel">
         <h2>Atalhos</h2>
         <p class="note">
-          Use <b>Control</b>, <b>Alt</b>, <b>Shift</b> ou <b>Command</b> mais uma tecla. Nada de repetir entre os atalhos.
+          Clique em <b>Alterar</b> e pressione a combinação. <b>Esc</b> cancela, <b>Backspace</b> desativa.
+          Ao menos um modificador, exceto F1–F24.
         </p>
-        <label class="field">
+        <div class="field">
           <span>DM</span>
-          <input id="hotkeyDm" type="text" spellcheck="false" autocomplete="off" placeholder="Control+Alt+0" />
-        </label>
-        <label class="field">
+          <div class="shortcut" id="hotkeyDm" data-hotkey="dm"></div>
+        </div>
+        <div class="field">
           <span>Novo NPC</span>
-          <input id="hotkeyNpc" type="text" spellcheck="false" autocomplete="off" placeholder="Control+Alt+N" />
-        </label>
-        <label class="field" style="margin-bottom: 0">
+          <div class="shortcut" id="hotkeyNpc" data-hotkey="npc"></div>
+        </div>
+        <div class="field" style="margin-bottom: 0">
           <span>Reenviar último</span>
-          <input id="hotkeyResend" type="text" spellcheck="false" autocomplete="off" placeholder="Control+Alt+R" />
-        </label>
+          <div class="shortcut" id="hotkeyResend" data-hotkey="resend"></div>
+        </div>
+        <div class="row between" style="margin-top: 9px">
+          <span class="empty" id="hotkeyHint">Alterações só valem ao salvar.</span>
+          <button id="saveHotkeys" class="primary tiny" type="button">Salvar</button>
+        </div>
       </section>
 
       <section class="panel">
@@ -411,8 +449,9 @@
         <ul id="roster"></ul>
         <div class="row between" style="margin-top: 9px">
           <button id="addSlot" class="tiny" type="button">+ Adicionar slot</button>
-          <span class="empty" id="rosterHint">● = slot ativo</span>
+          <button id="saveSlots" class="primary tiny" type="button">Salvar atalhos</button>
         </div>
+        <div class="empty" id="rosterHint">● = slot ativo</div>
       </section>
     </main>
 
@@ -437,6 +476,7 @@
       </form>
     </div>
 
+    <script src="accelerator.js"></script>
     <script src="renderer.js"></script>
   </body>
 </html>

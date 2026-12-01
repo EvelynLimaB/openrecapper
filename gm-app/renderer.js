@@ -4,9 +4,13 @@
  * Renderer — plain JS, no Node. Everything privileged goes through
  * `window.gm` (see preload.js). Text from config is always written with
  * textContent, never innerHTML.
+ *
+ * Shortcuts are captured game style: click Alterar, press the combination.
+ * The capture rules live in accelerator.js, shared with the main process.
  */
 
 const api = window.gm;
+const Accelerator = window.Accelerator;
 
 const PALETTE = [
   '#E74C3C',
@@ -19,6 +23,9 @@ const PALETTE = [
   '#E84393',
   '#95A5A6',
 ];
+
+const HOTKEY_NAMES = ['dm', 'npc', 'resend'];
+const HOTKEY_LABELS = { dm: 'DM', npc: 'novo NPC', resend: 'reenviar último' };
 
 const els = {
   lastLabel: document.getElementById('lastLabel'),
@@ -35,12 +42,15 @@ const els = {
   hotkeyDm: document.getElementById('hotkeyDm'),
   hotkeyNpc: document.getElementById('hotkeyNpc'),
   hotkeyResend: document.getElementById('hotkeyResend'),
+  saveHotkeys: document.getElementById('saveHotkeys'),
+  hotkeyHint: document.getElementById('hotkeyHint'),
   footDm: document.getElementById('footDm'),
   footSlots: document.getElementById('footSlots'),
   footNpc: document.getElementById('footNpc'),
   footResend: document.getElementById('footResend'),
   roster: document.getElementById('roster'),
   addSlot: document.getElementById('addSlot'),
+  saveSlots: document.getElementById('saveSlots'),
   resend: null,
   npcOverlay: document.getElementById('npcOverlay'),
   npcCard: document.getElementById('npcCard'),
@@ -53,6 +63,15 @@ const els = {
 let state = null;
 let rosterSignature = '';
 let busy = false;
+
+/** In-memory drafts: nothing is persisted until Salvar. */
+let draftHotkeys = null;
+let draftSlotAccelerators = null;
+
+/** Active capture session, if any. */
+let capture = null;
+
+const hotkeyControls = new Map();
 
 // ---------------------------------------------------------------------------
 // Small helpers
@@ -84,6 +103,226 @@ function slotLabel(slotNumber) {
   return `Ctrl+Alt+${slotNumber}`;
 }
 
+function resetDrafts() {
+  draftHotkeys = { ...((state && state.hotkeys) || {}) };
+  draftSlotAccelerators = new Map(
+    ((state && state.slots) || []).map((slot) => [slot.slot, slot.accelerator || '']),
+  );
+}
+
+/** Keep drafts in step with slots added/removed elsewhere, without losing captures. */
+function reconcileDrafts() {
+  if (!state) return;
+  if (!draftHotkeys) draftHotkeys = { ...(state.hotkeys || {}) };
+  if (!draftSlotAccelerators) draftSlotAccelerators = new Map();
+
+  const valid = new Set(state.slots.map((slot) => slot.slot));
+  for (const slotNumber of [...draftSlotAccelerators.keys()]) {
+    if (!valid.has(slotNumber)) draftSlotAccelerators.delete(slotNumber);
+  }
+  for (const slot of state.slots) {
+    if (!draftSlotAccelerators.has(slot.slot)) {
+      draftSlotAccelerators.set(slot.slot, slot.accelerator || '');
+    }
+  }
+}
+
+/** Every shortcut in play, draft included. */
+function shortcutEntries() {
+  const entries = [];
+  for (const slot of state ? state.slots : []) {
+    entries.push({
+      id: `slot:${slot.slot}`,
+      label: `slot ${slot.slot} (${slot.name})`,
+      value: draftSlotAccelerators.get(slot.slot) || '',
+    });
+  }
+  for (const name of HOTKEY_NAMES) {
+    entries.push({
+      id: `hotkey:${name}`,
+      label: HOTKEY_LABELS[name],
+      value: (draftHotkeys && draftHotkeys[name]) || '',
+    });
+  }
+  return entries;
+}
+
+function shortcutKey(value) {
+  return Accelerator.normalizeAccelerator(value || '').toLowerCase();
+}
+
+/** First other shortcut already using `accelerator`, or null. */
+function findDuplicate(id, accelerator) {
+  const target = shortcutKey(accelerator);
+  if (!target) return null;
+  for (const entry of shortcutEntries()) {
+    if (entry.id === id) continue;
+    if (entry.value && shortcutKey(entry.value) === target) return entry;
+  }
+  return null;
+}
+
+/** Client-side validation of the whole draft set (same rule as main). */
+function validateDrafts() {
+  const seen = new Map();
+  for (const entry of shortcutEntries()) {
+    if (!entry.value) continue;
+    if (!Accelerator.isValidAccelerator(entry.value)) {
+      return `Atalho ${entry.label}: combinação inválida`;
+    }
+    const key = shortcutKey(entry.value);
+    if (seen.has(key)) {
+      return `Atalho duplicado "${entry.value}": usado em ${seen.get(key)} e ${entry.label}`;
+    }
+    seen.set(key, entry.label);
+  }
+  return '';
+}
+
+// ---------------------------------------------------------------------------
+// Shortcut capture control
+// ---------------------------------------------------------------------------
+
+function beginCapture(control) {
+  if (capture) capture.cancel();
+
+  let done = false;
+
+  function finish(commit, value) {
+    if (done) return;
+    done = true;
+    window.removeEventListener('keydown', onKey, true);
+    window.removeEventListener('mousedown', onOutside, true);
+    capture = null;
+    if (commit) {
+      control.value = value || '';
+      if (typeof control.onCommit === 'function') control.onCommit(control.value);
+    }
+    control.paint();
+  }
+
+  function onKey(event) {
+    if (done) return;
+    // While capturing the window owns every key: nothing leaks to the app.
+    event.preventDefault();
+    event.stopPropagation();
+
+    if (event.key === 'Tab') {
+      finish(false);
+      return;
+    }
+
+    const result = Accelerator.acceleratorFromEvent(event);
+    if (result === null) return; // modifier, dead key or lone invalid key
+    if (result === 'CANCEL') {
+      finish(false);
+      return;
+    }
+
+    if (result !== '') {
+      const duplicate = findDuplicate(control.id, result);
+      if (duplicate) {
+        control.status.textContent = `Já usado em ${duplicate.label}. Escolha outra combinação.`;
+        control.status.classList.add('error');
+        control.kbd.textContent = 'Pressione a combinação…';
+        setConfigMsg(`Atalho ${control.label}: já usado em ${duplicate.label}`, 'error');
+        return; // keep capturing
+      }
+    }
+
+    finish(true, result);
+  }
+
+  function onOutside(event) {
+    if (control.root.contains(event.target)) return;
+    finish(false);
+  }
+
+  capture = { control, cancel: () => finish(false) };
+
+  control.root.classList.add('capturing');
+  control.kbd.classList.remove('empty');
+  control.kbd.textContent = 'Pressione a combinação…';
+  control.status.textContent = 'Capturando atalho… Esc cancela, Backspace desativa.';
+  control.status.classList.remove('error');
+  control.button.disabled = true;
+
+  window.addEventListener('keydown', onKey, true);
+  window.addEventListener('mousedown', onOutside, true);
+}
+
+function createShortcutControl({ id, label, value, onCommit }) {
+  const root = document.createElement('div');
+  root.className = 'shortcut';
+  root.dataset.shortcut = id;
+
+  const kbd = document.createElement('kbd');
+  kbd.className = 'combo';
+
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'tiny';
+  button.textContent = 'Alterar';
+  button.setAttribute('aria-label', `Alterar atalho ${label}`);
+
+  const status = document.createElement('span');
+  status.className = 'capture-status';
+  status.setAttribute('role', 'status');
+  status.setAttribute('aria-live', 'polite');
+
+  const control = {
+    id,
+    label,
+    root,
+    kbd,
+    button,
+    status,
+    value: '',
+    onCommit: typeof onCommit === 'function' ? onCommit : null,
+    paint() {
+      if (capture && capture.control === control) return;
+      root.classList.remove('capturing');
+      kbd.textContent = control.value || '—';
+      kbd.classList.toggle('empty', !control.value);
+      kbd.title = control.value || 'Atalho desativado';
+      status.textContent = '';
+      status.classList.remove('error');
+      button.disabled = false;
+      button.textContent = 'Alterar';
+    },
+    setValue(next) {
+      control.value = next || '';
+      control.paint();
+    },
+  };
+
+  button.addEventListener('click', () => {
+    if (capture && capture.control === control) return;
+    beginCapture(control);
+  });
+
+  control.setValue(value);
+  root.append(kbd, button, status);
+  return control;
+}
+
+function ensureHotkeyControls() {
+  for (const name of HOTKEY_NAMES) {
+    if (hotkeyControls.has(name)) continue;
+    const container = { dm: els.hotkeyDm, npc: els.hotkeyNpc, resend: els.hotkeyResend }[name];
+    const control = createShortcutControl({
+      id: `hotkey:${name}`,
+      label: HOTKEY_LABELS[name],
+      value: (draftHotkeys && draftHotkeys[name]) || '',
+      onCommit: (value) => {
+        draftHotkeys[name] = value;
+      },
+    });
+    container.append(control.root);
+    hotkeyControls.set(name, control);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Rendering
 // ---------------------------------------------------------------------------
@@ -111,6 +350,8 @@ function renderStatus() {
 }
 
 function renderConfig() {
+  reconcileDrafts();
+
   if (document.activeElement !== els.webhookUrl) {
     els.webhookUrl.value = state.webhookUrl || '';
   }
@@ -118,31 +359,30 @@ function renderConfig() {
   if (document.activeElement !== els.secret) {
     els.secret.value = '';
   }
-  els.secret.placeholder = state.hasSecret ? '•••••••• (salvo — deixe vazio para manter)' : 'não configurado';
+  els.secret.placeholder = state.hasSecret
+    ? '•••••••• (salvo — deixe vazio para manter)'
+    : 'não configurado';
   if (document.activeElement !== els.alwaysOnTop) {
     els.alwaysOnTop.checked = Boolean(state.alwaysOnTop);
   }
 
-  const hotkeys = state.hotkeys || {};
-  const pairs = [
-    [els.hotkeyDm, hotkeys.dm],
-    [els.hotkeyNpc, hotkeys.npc],
-    [els.hotkeyResend, hotkeys.resend],
-  ];
-  for (const [input, value] of pairs) {
-    if (document.activeElement !== input) input.value = value || '';
+  ensureHotkeyControls();
+  for (const name of HOTKEY_NAMES) {
+    const control = hotkeyControls.get(name);
+    if (control) control.setValue(draftHotkeys[name] || '');
   }
 
   els.dmUser.textContent = state.dmUserId
     ? `DM no servidor: <@${state.dmUserId}>`
     : 'DM no servidor: não definido';
 
-  els.footDm.textContent = hotkeys.dm || '—';
-  els.footNpc.textContent = hotkeys.npc || '—';
-  els.footResend.textContent = hotkeys.resend || '—';
+  els.footDm.textContent = draftHotkeys.dm || '—';
+  els.footNpc.textContent = draftHotkeys.npc || '—';
+  els.footResend.textContent = draftHotkeys.resend || '—';
   const slots = state.slots || [];
-  els.footSlots.textContent =
-    slots.length > 1 ? `${slots[0].accelerator}…` : slots[0] ? slots[0].accelerator : '—';
+  els.footSlots.textContent = slots[0]
+    ? (draftSlotAccelerators.get(slots[0].slot) || '—') + (slots.length > 1 ? '…' : '')
+    : '—';
 }
 
 function buildSlotRow(slot) {
@@ -220,28 +460,15 @@ function buildSlotRow(slot) {
   shortcut.className = 'slot-shortcut';
   const shortcutLabel = document.createElement('span');
   shortcutLabel.textContent = 'atalho';
-  const accel = document.createElement('input');
-  accel.type = 'text';
-  accel.className = 'accel';
-  accel.value = slot.accelerator || '';
-  accel.maxLength = 64;
-  accel.spellcheck = false;
-  accel.setAttribute('aria-label', `Atalho do slot ${slot.slot}`);
-  accel.title = 'Control, Alt, Shift ou Command + uma tecla';
-  accel.addEventListener('change', () => {
-    const value = accel.value.trim();
-    const slots = state.slots.map((s) =>
-      s.slot === slot.slot ? { ...s, accelerator: value } : s,
-    );
-    persist({ slots }, `Atalho do slot ${slot.slot} salvo`);
+  const control = createShortcutControl({
+    id: `slot:${slot.slot}`,
+    label: `do slot ${slot.slot}`,
+    value: draftSlotAccelerators.get(slot.slot) || '',
+    onCommit: (value) => {
+      draftSlotAccelerators.set(slot.slot, value);
+    },
   });
-  accel.addEventListener('keydown', (event) => {
-    if (event.key === 'Enter') {
-      event.preventDefault();
-      accel.blur();
-    }
-  });
-  shortcut.append(shortcutLabel, accel);
+  shortcut.append(shortcutLabel, control.root);
   item.append(main, shortcut);
   return item;
 }
@@ -250,6 +477,7 @@ function renderRoster(force) {
   const signature = JSON.stringify({
     slots: state.slots,
     active: state.activeSlot,
+    accelerators: [...draftSlotAccelerators.entries()],
   });
   if (!force && signature === rosterSignature) return;
   rosterSignature = signature;
@@ -268,6 +496,7 @@ function renderRoster(force) {
 
 function render() {
   if (!state) return;
+  reconcileDrafts();
   els.lastLabel.textContent = state.lastLabel || '—';
   els.lastLabel.style.color = state.lastLabel ? 'var(--text)' : 'var(--muted)';
   renderStatus();
@@ -279,44 +508,84 @@ function render() {
 // Actions
 // ---------------------------------------------------------------------------
 
-async function persist(draft, okMessage) {
-  if (busy) return;
+async function persist(draft, okMessage, syncShortcuts) {
+  if (busy) return false;
   busy = true;
   try {
     const result = await api.saveConfig(draft);
     if (result && result.ok && result.state) {
       state = result.state;
+      if (syncShortcuts) resetDrafts();
       rosterSignature = '';
       render();
       setConfigMsg(okMessage || 'Salvo', 'ok');
-    } else {
-      setConfigMsg((result && result.message) || 'Não foi possível salvar', 'error');
+      return true;
     }
+    setConfigMsg((result && result.message) || 'Não foi possível salvar', 'error');
+    return false;
   } catch (err) {
     setConfigMsg(`Erro ao salvar: ${err.message}`, 'error');
+    return false;
   } finally {
     busy = false;
   }
 }
 
 async function saveSettings() {
+  reconcileDrafts();
+  const invalid = validateDrafts();
+  if (invalid) {
+    setConfigMsg(invalid, 'error');
+    return;
+  }
+
   const draft = {
     webhookUrl: els.webhookUrl.value.trim(),
     alwaysOnTop: els.alwaysOnTop.checked,
-    hotkeys: {
-      dm: els.hotkeyDm.value.trim(),
-      npc: els.hotkeyNpc.value.trim(),
-      resend: els.hotkeyResend.value.trim(),
-    },
+    hotkeys: { ...draftHotkeys },
   };
   const secret = els.secret.value;
   if (secret.length > 0) draft.secret = secret;
 
   els.saveConfig.disabled = true;
   try {
-    await persist(draft, 'Configuração salva');
+    await persist(draft, 'Configuração salva', true);
   } finally {
     els.saveConfig.disabled = false;
+  }
+}
+
+async function saveHotkeys() {
+  reconcileDrafts();
+  const invalid = validateDrafts();
+  if (invalid) {
+    setConfigMsg(invalid, 'error');
+    return;
+  }
+  els.saveHotkeys.disabled = true;
+  try {
+    await persist({ hotkeys: { ...draftHotkeys } }, 'Atalhos salvos', true);
+  } finally {
+    els.saveHotkeys.disabled = false;
+  }
+}
+
+async function saveSlotShortcuts() {
+  reconcileDrafts();
+  const invalid = validateDrafts();
+  if (invalid) {
+    setConfigMsg(invalid, 'error');
+    return;
+  }
+  const slots = state.slots.map((slot) => ({
+    ...slot,
+    accelerator: draftSlotAccelerators.get(slot.slot) || '',
+  }));
+  els.saveSlots.disabled = true;
+  try {
+    await persist({ slots }, 'Atalhos do roster salvos', true);
+  } finally {
+    els.saveSlots.disabled = false;
   }
 }
 
@@ -334,6 +603,7 @@ async function importSetup() {
     const result = await api.importPairCode(code);
     if (result && result.ok && result.state) {
       state = result.state;
+      resetDrafts();
       rosterSignature = '';
       render();
       els.setupCode.value = '';
@@ -453,6 +723,8 @@ function buildResendButton() {
 function wire() {
   buildResendButton();
   els.saveConfig.addEventListener('click', saveSettings);
+  els.saveHotkeys.addEventListener('click', saveHotkeys);
+  els.saveSlots.addEventListener('click', saveSlotShortcuts);
   els.setupImport.addEventListener('click', importSetup);
   els.setupCode.addEventListener('keydown', (event) => {
     if (event.key === 'Enter') {
@@ -479,9 +751,16 @@ function wire() {
 }
 
 async function boot() {
+  if (!Accelerator) {
+    els.status.textContent = 'Erro: accelerator.js não carregou';
+    els.status.className = 'error';
+    return;
+  }
+
   wire();
   try {
     state = await api.getState();
+    resetDrafts();
     render();
   } catch (err) {
     els.status.textContent = `Erro ao carregar: ${err.message}`;
@@ -490,6 +769,8 @@ async function boot() {
 
   api.onState((next) => {
     state = next;
+    // Keep unsaved captures: only reconcile slots that appeared/disappeared.
+    reconcileDrafts();
     render();
   });
 
