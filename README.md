@@ -20,9 +20,13 @@ optionally emails it to your group.
 - **Concurrent recordings** *(optional)* — Record several meetings in the same server at once by supplying extra bot tokens via `DISCORD_TOKENS`.
 - **`/status`** — Show active recording sessions.
 - **`/set-summary-channel`** — Choose which text channel session summaries are posted in (`set`/`clear`/`show`); defaults to the channel where `/record` ran.
+- **`/dm`** — Choose which user is the DM/Narrator for **this server** (`set`/`show`/`clear`, Manage Server). The per-guild choice wins; `CHARACTER_DM_USER_IDS` stays as the fallback for servers that never set one.
 - **`/openrecapper-issue`** — Describe a bug, feature, or idea and have it filed as a GitHub issue.
+- **`/pair`** — Generate a one-time setup code for the [GM desktop app](#gm-desktop-app).
 - **Real-time transcription** — Live transcript streamed to a text channel as people talk.
 - **Batch transcription** — High-quality Deepgram Nova-3 transcription with speaker diarization on stop.
+- **Per-utterance character labels** — The final transcript labels each utterance with the character that was active when the utterance **began**, from a timestamped timeline of switches (DM, player characters, NPCs).
+- **Control bridge** *(optional)* — Signed webhook commands for external hotkeys. The payload carries the key-press timestamp, not the delivery time, so network delay never shifts a label.
 - **AI session summary** *(optional)* — A structured Markdown recap after the call (overview, key points, questions/disagreements, references, action items, quotes).
 - **Email delivery** *(optional)* — Emails the summary + transcript links to a configured address.
 - **Cloud archival** *(optional)* — Uploads recordings/transcripts to any S3-compatible bucket (e.g. Cloudflare R2) with download links.
@@ -43,6 +47,30 @@ optionally emails it to your group.
 5. Artifacts (WAV, transcript) are optionally uploaded to your S3-compatible bucket.
 6. Results are posted to Discord; an AI summary + email are sent if a relay is configured.
 
+## GM desktop app
+
+A small Electron tray app for the GM lives in [`gm-app/`](gm-app/). It runs on
+the GM's own machine and talks to the bot only by POSTing signed commands to a
+webhook in a private control channel — no gateway round-trip, and nothing
+listening for inbound connections.
+
+Setup is two steps: run `/pair` in the server (needs Manage Server) to get a
+one-time setup code, then paste that code into the app. The app fills in the
+webhook URL, the shared secret, and the DM.
+
+Default hotkeys:
+
+| Hotkey | Action |
+|---|---|
+| `Ctrl+Alt+0` | switch to the DM/Narrator |
+| `Ctrl+Alt+1` … `Ctrl+Alt+9` | switch to character slot 1–9 |
+| `Ctrl+Alt+N` | new NPC |
+| `Ctrl+Alt+R` | resend the last command that failed |
+
+The webhook is **one-way**: the app can show that a command was *sent*, never
+that it was *applied*. See [`gm-app/README.md`](gm-app/README.md) for install,
+configuration, and the wire format.
+
 ## What you need to bring
 
 Each operator runs and pays for their own:
@@ -57,7 +85,8 @@ Each operator runs and pays for their own:
 
 **Requirements:** Node.js 22+ (required by `@discordjs/voice` 0.19+) and a
 toolchain able to build native modules (`@discordjs/opus`, `sodium-native`,
-`@snazzah/davey`).
+`@snazzah/davey`). The [GM desktop app](#gm-desktop-app) needs nothing from the
+host but **outbound HTTPS**: no open ports, no port forwarding, no VPN.
 
 1. **Clone and install**
    ```bash
@@ -96,6 +125,17 @@ toolchain able to build native modules (`@discordjs/opus`, `sodium-native`,
    R2 uploads are grouped under folders named for these meetings, e.g.
    `recordings/SIG-FPT/YYYY-MM-DD/...`.
 
+   **Control bridge for the GM app** *(optional)*: create a **private** text
+   channel that only the GM can read, and give the bot **View Channel** +
+   **Manage Messages** there (it deletes each command message once applied).
+   Set `CONTROL_CHANNEL_ID` and `CONTROL_SECRET` in `.env` — a long random
+   secret, identical in the app. `/pair` additionally needs **Manage Webhooks**
+   in that channel to create the setup webhook; without it the code simply omits
+   the webhook URL and the GM pastes it in manually. Keep the channel private:
+   the bridge only accepts messages that arrive through a webhook (not from
+   normal users), but anyone who can manage webhooks there can mint one, and the
+   secret is the second gate.
+
 3. **Register slash commands** (against your own app)
    ```bash
    npm run register
@@ -115,6 +155,10 @@ Permissions integer `3263488`: View Channel, Connect, Speak (required even
 though the bot is muted), Send Messages, Attach Files, Embed Links, Read Message
 History. (Use Slash Commands is granted by the `applications.commands` scope, not
 a permission bit.)
+
+The optional control bridge needs **View Channel** and **Manage Messages** on its
+private channel, and `/pair` needs **Manage Webhooks** there as well — neither is
+part of the integer above.
 
 OAuth2 scopes: `bot`, `applications.commands`.
 
@@ -208,6 +252,13 @@ Keep secrets in environment variables (or your platform's secret store), never
 in the repo. There is no shared hosting or shared credentials — each fork runs
 its own instance and pays for its own Discord app, Deepgram, storage, and host.
 
+## Tests
+
+`npm test` runs the suites in `tests/` directly with `tsx` (no build step).
+Besides the audio, session, storage, and delivery suites, it covers the character
+and desktop-app features: `test-dm-command`, `test-character-timeline`,
+`test-control-bridge`, and `test-pair-code`.
+
 ## Architecture
 
 ```
@@ -217,7 +268,7 @@ src/
 ├── config.ts                         # Environment config
 ├── register-commands.ts              # Slash command registration script
 ├── commands/                         # /record /record-access /stop /status /schedule
-│                                     #   /test-schedule /set-summary-channel
+│                                     #   /test-schedule /set-summary-channel /dm /pair
 │                                     #   /openrecapper-issue /grapevine
 ├── workers/
 │   └── voice-worker.ts               # Voice channel recorder (per-user streams)
@@ -241,7 +292,11 @@ src/
     ├── issue-draft-service.ts        # Turns /openrecapper-issue text into an issue draft (via relay)
     ├── github-issue-client.ts        # Files GitHub issues via a fine-grained PAT
     ├── health-check.ts               # Startup Deepgram/relay health probes
-    └── grapevine-service.ts          # Cross-server reaction forwarding
+    ├── grapevine-service.ts          # Cross-server reaction forwarding
+    ├── dm-store.ts                   # Per-guild DM/Narrator (env fallback)
+    ├── character-mode-service.ts     # Speaker labels + per-utterance label timeline
+    ├── control-bridge.ts             # Signed webhook hotkeys from the GM app
+    └── campaign-terms-service.ts     # Curated campaign keyterms for Deepgram
 ```
 
 ## Tech stack
@@ -250,6 +305,7 @@ src/
 - [@snazzah/davey](https://github.com/Snazzah/davey) — DAVE E2EE native module
 - [Deepgram Nova-3](https://deepgram.com/) — batch + streaming transcription
 - [node-cron](https://github.com/node-cron/node-cron) — scheduled auto-join
+- [Electron](https://www.electronjs.org/) — GM desktop app (`gm-app/`)
 - Optional: any S3-compatible store (e.g. [Cloudflare R2](https://developers.cloudflare.com/r2/)) for archival
 - Node.js 22, TypeScript
 
