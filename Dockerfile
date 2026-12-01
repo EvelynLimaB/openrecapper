@@ -9,7 +9,10 @@ WORKDIR /app
 
 # Install dependencies
 COPY package.json package-lock.json ./
-RUN npm ci
+# esbuild's install script can exec the binary while it is still open on
+# overlayfs, failing with ETXTBSY. Foreground scripts run lifecycle scripts
+# serially, which avoids the race.
+RUN npm ci --foreground-scripts
 
 # Copy source
 COPY tsconfig.json ./
