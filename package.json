@@ -13,7 +13,7 @@
     "start": "node dist/index.js",
     "dev": "npx tsx src/index.ts",
     "register": "npx tsx src/register-commands.ts",
-    "test": "npx tsx tests/test-mixdown.ts && npx tsx tests/test-recorder-pool.ts && npx tsx tests/test-channel-guard.ts && npx tsx tests/test-character-mode.ts && npx tsx tests/test-transcription-chunks.ts && npx tsx tests/test-recording-cleanup.ts"
+    "test": "npx tsx tests/test-mixdown.ts && npx tsx tests/test-recorder-pool.ts && npx tsx tests/test-channel-guard.ts && npx tsx tests/test-character-mode.ts && npx tsx tests/test-transcription-chunks.ts && npx tsx tests/test-recording-cleanup.ts && npx tsx tests/test-recording-sink.ts && npx tsx tests/test-voice-worker-stop.ts && npx tsx tests/test-wav-planning.ts && npx tsx tests/test-wav-segments.ts && npx tsx tests/test-audio-assembly.ts && npx tsx tests/test-session-postprocess.ts && npx tsx tests/test-session-stop.ts && npx tsx tests/test-session-lock.ts && npx tsx tests/test-storage-upload.ts && npx tsx tests/test-audio-link-delivery.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1014.0",

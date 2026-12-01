@@ -11,6 +11,16 @@ import { TextChannel, MessageCreateOptions } from 'discord.js';
 import path from 'path';
 import fs from 'fs';
 import { meetingFolderFromCallName } from './call-naming';
+import { WavPart } from './wav-segments';
+import { assembleAudio } from './audio-assembly';
+import { runPostProcess } from './session-postprocess';
+import { beginSessionStop, SessionStopResult } from './session-stop';
+import {
+  AudioLinkDeliveryError,
+  buildAudioLinkMessages,
+  deliverAudioLinkMessages,
+} from './audio-link-delivery';
+import { PublicationResult } from './storage-service';
 
 export interface RecordingSession {
   guildId: string;
@@ -23,6 +33,12 @@ export interface RecordingSession {
   // Snapshot taken before live transcription closes/clears session-only RPG state.
   finalSpeakerPresentations: Map<string, SpeakerPresentation> | null;
   startedAt: number;
+  /** Wall-clock stop time; captured once, before any async teardown. */
+  stoppedAt?: number;
+  /** True from the first stop request until finalization. */
+  stopping?: boolean;
+  /** Shared by every concurrent stop request. */
+  stopPromise?: Promise<SessionStopResult> | null;
   silenceCheckTimer: ReturnType<typeof setInterval> | null;
   sessionDir: string;
   activeMarkerPath: string;
@@ -57,6 +73,12 @@ export interface SessionInfo {
 interface DeliveryArtifacts {
   sessionDir: string;
   combinedWavPath: string;
+  audioParts: WavPart[];
+  audioWarning: string;
+  legacyRecording: boolean;
+  publication: PublicationResult | null;
+  manifestUrl: string;
+  audioLinks: Array<{ file: string; url: string; durationMs: number }>;
   srtPath?: string;
   txtPath?: string;
   metadataPath?: string;
@@ -69,7 +91,6 @@ interface DeliveryArtifacts {
   speakerCount: number;
   transcriptionFailed: boolean;
   transcriptionError?: string;
-  r2Prefix: string;
   uploadWarning: string;
   relayWarning: string;
   emailWarning: string;
@@ -316,52 +337,90 @@ export class WorkerManager {
     }
   }
 
-  async stopRecording(channelId: string): Promise<{ fileCount: number; requesterId: string; sessionDir: string }> {
+  async stopRecording(
+    channelId: string,
+  ): Promise<{ fileCount: number; requesterId: string; sessionDir: string }> {
     const session = this.sessions.get(channelId);
     if (!session) {
       throw new Error('No active session for this channel');
     }
 
-    // Clear silence-timeout timer
-    if (session.silenceCheckTimer) {
-      clearInterval(session.silenceCheckTimer);
-      session.silenceCheckTimer = null;
-    }
-
-    // Snapshot RPG presentation before close() clears the session-only state.
-    if (session.liveTranscription) {
-      session.finalSpeakerPresentations =
-        session.liveTranscription.getPresentationSnapshot();
-    }
-
-    // Close live transcription streams first to flush final results
-    if (session.liveTranscription) {
-      try {
-        await session.liveTranscription.close();
-        console.log('[WorkerManager] Live transcription closed');
-      } catch (err) {
-        console.error('[WorkerManager] Error closing live transcription:', err);
-      }
-    }
-
-    const result = await session.worker.stop();
-    const finalized = this.finalizeStoppedSession(session);
-
-    console.log(`[WorkerManager] Stopped recording in channel ${channelId}, ${result.files.length} files`);
-
-    // Kick off transcription in background only for the stop path that owns
-    // finalization. A stale concurrent stop must not duplicate delivery.
-    if (finalized) {
-      this.withPostProcessSlot(() => this.transcribeAndDeliver(result, session)).catch((err) => {
-        console.error('[WorkerManager] Transcription failed:', err);
-      });
-    }
+    const result = await this.stopSession(session, 'manual');
 
     return {
-      fileCount: result.files.length,
-      requesterId: session.requesterId,
+      fileCount: result.fileCount,
+      requesterId: result.requesterId,
       sessionDir: result.sessionDir,
     };
+  }
+
+  /**
+   * The single teardown path. Manual stop, silence auto-stop and
+   * empty-channel auto-stop all funnel here; beginSessionStop guarantees one
+   * transition, one stoppedAt and one finalization.
+   */
+  private stopSession(
+    session: RecordingSession,
+    reason: string,
+  ): Promise<SessionStopResult> {
+    return beginSessionStop(session, reason, Date.now, async (stoppedAt) => {
+      // Timers are cancelled inside the single-flight section, so re-entry
+      // cannot schedule a second auto-stop.
+      if (session.silenceCheckTimer) {
+        clearInterval(session.silenceCheckTimer);
+        session.silenceCheckTimer = null;
+      }
+
+      if (session.liveTranscription) {
+        // Snapshot before close() clears the session-only RPG state.
+        session.finalSpeakerPresentations =
+          session.liveTranscription.getPresentationSnapshot();
+
+        try {
+          await session.liveTranscription.close();
+          console.log('[WorkerManager] Live transcription closed');
+        } catch (err) {
+          console.error('[WorkerManager] Error closing live transcription:', err);
+        }
+      }
+
+      let result: StopResult;
+      try {
+        result = await session.worker.stop();
+      } catch (err) {
+        // Never leave a half-dead session in the map: release the lease and
+        // remove the marker, then propagate.
+        try {
+          this.finalizeStoppedSession(session);
+        } catch (cleanupError) {
+          console.error('[WorkerManager] Cleanup after failed stop also failed:', cleanupError);
+        }
+        throw err;
+      }
+
+      const finalized = this.finalizeStoppedSession(session);
+
+      // Background work only for the stop call that owns finalization; a late
+      // concurrent caller must not duplicate delivery.
+      if (finalized) {
+        this.withPostProcessSlot(() => this.transcribeAndDeliver(result, session)).catch((err) => {
+          console.error('[WorkerManager] Transcription failed:', err);
+        });
+      }
+
+      console.log(
+        `[WorkerManager] Stopped recording in channel ${session.channelId} ` +
+        `(${reason}), ${result.files.length} files, ` +
+        `stoppedAt=${new Date(stoppedAt).toISOString()}`,
+      );
+
+      return {
+        fileCount: result.files.length,
+        requesterId: session.requesterId,
+        sessionDir: result.sessionDir,
+        finalized,
+      };
+    });
   }
 
   private async transcribeAndDeliver(
@@ -437,11 +496,6 @@ export class WorkerManager {
   ): Promise<DeliveryArtifacts> {
     const { files, userMap, userStartTimes, sessionStartedAt } = stopResult;
     const sessionDir = stopResult.sessionDir;
-    const combinedPcmPath = path.join(sessionDir, 'combined.pcm');
-    const combinedWavPath = path.join(sessionDir, 'recording.wav');
-
-    await this.mixdownPcmFiles(files, userStartTimes, sessionStartedAt, combinedPcmPath);
-    await this.pcmToWavStream(combinedPcmPath, combinedWavPath);
 
     const speakerNames = await this.resolveSpeakerNames(client, session.guildId, userMap);
     const presentationUsers = new Map<string, string>();
@@ -456,15 +510,53 @@ export class WorkerManager {
     const rosterHeader = this.buildRosterHeader(presentationUsers);
 
     const transcriptionService = new TranscriptionService(Config.DEEPGRAM_API_KEY);
-    const transcript = await this.transcribeWithRetry(
-      transcriptionService,
-      files,
-      userMap,
-      userStartTimes,
-      sessionStartedAt,
-      presentationUsers,
-      sessionDir,
-    );
+
+    // Ordering is explicit: assembly first (it can only warn), transcription
+    // ALWAYS afterwards, from the individual PCM tracks.
+    const outcome = await runPostProcess({
+      assembleAudio: () =>
+        assembleAudio({
+          files,
+          userStartTimes,
+          sessionStartedAt,
+          sessionDir,
+          mixdown: (trackFiles, starts, startedAt, outputPath) =>
+            this.mixdownPcmFiles(trackFiles, starts, startedAt, outputPath),
+        }),
+      transcribe: async () => {
+        const result = await this.transcribeWithRetry(
+          transcriptionService,
+          files,
+          userMap,
+          userStartTimes,
+          sessionStartedAt,
+          presentationUsers,
+          sessionDir,
+        );
+        if (!result.ok) return { ok: false as const, error: result.error };
+        return {
+          ok: true as const,
+          text: result.value.text,
+          srt: result.value.srt,
+          segmentCount: result.value.segments.length,
+        };
+      },
+    });
+
+    const audioParts = outcome.audio.parts;
+    const legacyRecording = Boolean(outcome.audio.legacyRecordingPath);
+    const combinedWavPath = audioParts[0]?.path ?? outcome.audio.legacyRecordingPath ?? '';
+
+    const audioWarnings = [
+      stopResult.writeErrors.length > 0
+        ? `⚠️ ${stopResult.writeErrors.length} per-speaker PCM file(s) did not flush cleanly; ` +
+          'those tracks may be truncated. Transcription continues for the remaining audio.'
+        : '',
+      outcome.audio.warning,
+    ].filter(Boolean);
+    const audioWarning = audioWarnings.join('\n');
+
+    const transcript = outcome.transcription;
 
     let transcriptText = '';
     let transcriptSrt = '';
@@ -481,8 +573,8 @@ export class WorkerManager {
     let emailWarning = '';
 
     if (transcript.ok) {
-      transcriptText = transcript.value.text;
-      transcriptSrt = transcript.value.srt;
+      transcriptText = transcript.text;
+      transcriptSrt = transcript.srt;
       // Count actual Discord speakers, not presentation labels. Two users can
       // legally share a label when the DM impersonates a PC.
       speakerCount = speakerNames.size;
@@ -497,9 +589,15 @@ export class WorkerManager {
         channelId: session.channelId,
         requesterId: session.requesterId,
         startedAt: new Date(session.startedAt).toISOString(),
-        stoppedAt: new Date().toISOString(),
+        stoppedAt: new Date(session.stoppedAt ?? Date.now()).toISOString(),
+        finalizedAt: new Date().toISOString(),
         speakers: Object.fromEntries(speakerNames),
-        segmentCount: transcript.value.segments.length,
+        segmentCount: transcript.segmentCount,
+        audioAvailable: audioParts.length > 0 || legacyRecording,
+        audioWarning,
+        audioParts: audioParts.map(({ file, startMs, durationMs, bytes, sha256 }) => ({
+          file, startMs, durationMs, bytes, sha256,
+        })),
       }, null, 2));
       console.log(`[WorkerManager] Transcripts saved to ${sessionDir}`);
 
@@ -531,7 +629,10 @@ export class WorkerManager {
         [
           `Transcription failed for ${session.callName}`,
           `Session: ${sessionDir}`,
-          `Audio: ${combinedWavPath}`,
+          `Audio available: ${audioParts.length > 0 || legacyRecording}`,
+          `Audio parts (${audioParts.length}):`,
+          ...audioParts.map((part) => `  - ${part.file} (sha256:${part.sha256})`),
+          ...(audioParts.length === 0 && !legacyRecording ? ['  (none)'] : []),
           `Time: ${new Date().toISOString()}`,
           `Error: ${transcriptionError}`,
         ].join('\n') + '\n',
@@ -543,22 +644,66 @@ export class WorkerManager {
         channelId: session.channelId,
         requesterId: session.requesterId,
         startedAt: new Date(session.startedAt).toISOString(),
-        stoppedAt: new Date().toISOString(),
+        stoppedAt: new Date(session.stoppedAt ?? Date.now()).toISOString(),
+        finalizedAt: new Date().toISOString(),
         speakers: Object.fromEntries(speakerNames),
         transcriptionFailed: true,
         transcriptionError,
+        audioAvailable: audioParts.length > 0 || legacyRecording,
+        audioWarning,
+        audioParts: audioParts.map(({ file, startMs, durationMs, bytes, sha256 }) => ({
+          file, startMs, durationMs, bytes, sha256,
+        })),
       }, null, 2));
       console.error(`[WorkerManager] Transcription failed after retry; marker saved to ${markerPath}`);
     }
 
-    let r2Prefix = '';
     let uploadWarning = '';
+    let publication: PublicationResult | null = null;
+    let manifestUrl = '';
+    let audioLinks: Array<{ file: string; url: string; durationMs: number }> = [];
+
     if (StorageService.isConfigured()) {
       try {
         const storage = new StorageService();
-        const uploadResult = await storage.uploadSession(sessionDir, meetingFolderFromCallName(session.callName));
-        r2Prefix = uploadResult.prefix;
-        console.log(`[WorkerManager] Uploaded to R2: ${r2Prefix}`);
+        publication = await storage.uploadSession(
+          sessionDir,
+          meetingFolderFromCallName(session.callName),
+        );
+        if (publication.publicBase) {
+          manifestUrl = `${publication.publicBase}/${publication.manifestKey}`;
+        }
+
+        for (const part of publication.parts) {
+          audioLinks.push({
+            file: path.basename(part.logical),
+            url: publication.publicBase
+              ? `${publication.publicBase}/${part.key}`
+              : part.logical,
+            durationMs: part.durationMs,
+          });
+        }
+
+        if (legacyRecording) {
+          const legacyFile = publication.files.find((entry) => entry.logical === 'recording.wav');
+          if (legacyFile) {
+            audioLinks.push({
+              file: 'recording.wav',
+              url: publication.publicBase
+                ? `${publication.publicBase}/${legacyFile.key}`
+                : legacyFile.logical,
+              durationMs: Math.max(
+                0,
+                Math.round(((session.stoppedAt ?? Date.now()) - session.startedAt)),
+              ),
+            });
+          }
+        }
+
+        console.log(
+          `[WorkerManager] Published to R2: ${publication.prefix} ` +
+          `(publication ${publication.publicationId})`,
+        );
       } catch (err) {
         uploadWarning = `⚠️ Cloud upload failed; files remain on the server at \`${sessionDir}\`.`;
         console.error('[WorkerManager] R2 upload failed:', err);
@@ -568,11 +713,28 @@ export class WorkerManager {
       console.warn('[WorkerManager] R2 not configured, skipping cloud upload');
     }
 
+    if (audioLinks.length === 0) {
+      audioLinks = audioParts.map((part) => ({
+        file: path.basename(part.file),
+        url: part.file,
+        durationMs: part.durationMs,
+      }));
+    }
+    if (audioLinks.length === 0 && legacyRecording) {
+      audioLinks = [{ file: 'recording.wav', url: 'recording.wav', durationMs: 0 }];
+    }
+
     if (transcript.ok && Config.SUMMARY_EMAIL_TO && RelayClient.isConfigured()) {
       try {
         await this.emailSession(session, {
           sessionDir,
           combinedWavPath,
+          audioParts,
+          audioWarning,
+          legacyRecording,
+          publication,
+          manifestUrl,
+          audioLinks,
           srtPath,
           txtPath,
           metadataPath,
@@ -585,7 +747,6 @@ export class WorkerManager {
           speakerCount,
           transcriptionFailed,
           transcriptionError,
-          r2Prefix,
           uploadWarning,
           relayWarning,
           emailWarning,
@@ -600,6 +761,12 @@ export class WorkerManager {
     return {
       sessionDir,
       combinedWavPath,
+      audioParts,
+      audioWarning,
+      legacyRecording,
+      publication,
+      manifestUrl,
+      audioLinks,
       srtPath,
       txtPath,
       metadataPath,
@@ -612,7 +779,6 @@ export class WorkerManager {
       speakerCount,
       transcriptionFailed,
       transcriptionError,
-      r2Prefix,
       uploadWarning,
       relayWarning,
       emailWarning,
@@ -694,17 +860,31 @@ export class WorkerManager {
   }
 
   private async emailSession(session: RecordingSession, artifacts: DeliveryArtifacts): Promise<void> {
-    const durSec = Math.round((Date.now() - session.startedAt) / 1000);
+    const durSec = Math.round(
+      ((session.stoppedAt ?? Date.now()) - session.startedAt) / 1000,
+    );
     const durStr = `${Math.floor(durSec / 60)}m ${durSec % 60}s`;
     const participantList = Array.from(artifacts.speakerNames.values()).join(', ') || '(names not detected)';
-    const publicBase = Config.R2_PUBLIC_URL;
     let links = '';
-    if (artifacts.r2Prefix && publicBase) {
+
+    if (artifacts.publication?.publicBase) {
+      const publicBase = artifacts.publication.publicBase;
+      const fileUrl = (logical: string): string => {
+        const file = artifacts.publication?.files.find((entry) => entry.logical === logical);
+        return file ? `${publicBase}/${file.key}` : '';
+      };
+
       links = `\n\nDownloads:\n` +
-        (artifacts.summaryText ? `  Summary (.md): ${publicBase}/${artifacts.r2Prefix}/summary.md\n` : '') +
-        `  Transcript (.txt): ${publicBase}/${artifacts.r2Prefix}/transcript.txt\n` +
-        `  Subtitles (.srt): ${publicBase}/${artifacts.r2Prefix}/transcript.srt\n` +
-        `  Audio (.wav): ${publicBase}/${artifacts.r2Prefix}/recording.wav`;
+        (artifacts.summaryText && fileUrl('summary.md')
+          ? `  Summary (.md): ${fileUrl('summary.md')}\n`
+          : '') +
+        `  Transcript (.txt): ${fileUrl('transcript.txt')}\n` +
+        `  Subtitles (.srt): ${fileUrl('transcript.srt')}\n` +
+        (artifacts.audioLinks.length > 0
+          ? `  Audio (${artifacts.audioLinks.length} part(s)):\n` +
+            artifacts.audioLinks.map((part) => `    ${part.file}: ${part.url}`).join('\n')
+          : '  Audio: not available') +
+        `\n  Manifest: ${artifacts.manifestUrl}`;
     }
     const bodyParts = [
       `${session.callName}`,
@@ -732,16 +912,51 @@ export class WorkerManager {
     );
   }
 
+  private async writeDeliveryStatus(
+    sessionDir: string,
+    status: {
+      audioDelivery: 'not-applicable' | 'not-attempted' | 'complete' | 'partial';
+      audioMessages: number;
+      audioMessagesExpected: number;
+      audioParts: number;
+      legacyRecording: boolean;
+      manifest: string | null;
+      reason: string;
+    },
+  ): Promise<boolean> {
+    try {
+      const target = path.join(sessionDir, 'delivery-status.json');
+      const tmp = `${target}.tmp.${process.pid}`;
+      fs.writeFileSync(
+        tmp,
+        JSON.stringify({ ...status, at: new Date().toISOString() }, null, 2) + '\n',
+        'utf8',
+      );
+      fs.renameSync(tmp, target);
+      return true;
+    } catch (err) {
+      console.error('[WorkerManager] Failed to write delivery-status.json:', err);
+      return false;
+    }
+  }
+
   private async postDeliveryMessage(
     textChannel: any,
     session: RecordingSession,
     artifacts: DeliveryArtifacts,
     client: any
   ): Promise<void> {
-    const durationSec = Math.round((Date.now() - session.startedAt) / 1000);
+    const durationSec = Math.round(
+      ((session.stoppedAt ?? Date.now()) - session.startedAt) / 1000,
+    );
     const mins = Math.floor(durationSec / 60);
     const secs = durationSec % 60;
-    const warnings = [artifacts.uploadWarning, artifacts.relayWarning, artifacts.emailWarning].filter(Boolean);
+    const warnings = [
+      artifacts.audioWarning,
+      artifacts.uploadWarning,
+      artifacts.relayWarning,
+      artifacts.emailWarning,
+    ].filter(Boolean);
 
     if (artifacts.transcriptionFailed) {
       warnings.unshift(`⚠️ Deepgram transcription failed after retry; audio is preserved at \`${artifacts.sessionDir}\`.`);
@@ -764,27 +979,38 @@ export class WorkerManager {
     // link. (The old 25MB guard let 21MB files through and 413'd the whole post.)
     const WAV_ATTACH_LIMIT = 8 * 1024 * 1024;
     let wavAttachment: NonNullable<MessageCreateOptions['files']>[number] | null = null;
-    if (fs.existsSync(artifacts.combinedWavPath)) {
+    if (artifacts.combinedWavPath && fs.existsSync(artifacts.combinedWavPath)) {
       const wavSize = fs.statSync(artifacts.combinedWavPath).size;
       if (wavSize < WAV_ATTACH_LIMIT) {
-        wavAttachment = { attachment: artifacts.combinedWavPath, name: 'recording.wav' };
+        wavAttachment = {
+          attachment: artifacts.combinedWavPath,
+          name: artifacts.legacyRecording ? 'recording.wav' : path.basename(artifacts.combinedWavPath),
+        };
       } else {
         console.log(`[WorkerManager] Audio file too large for Discord (${(wavSize / 1024 / 1024).toFixed(1)}MB), skipping attachment (available via R2 link)`);
       }
     }
 
     let r2Note = '';
-    if (artifacts.r2Prefix) {
-      const publicBase = Config.R2_PUBLIC_URL;
-      if (publicBase) {
-        r2Note = `\n\n📁 **Recordings:**\n` +
-          (artifacts.summaryText ? `📝 Summary: ${publicBase}/${artifacts.r2Prefix}/summary.md\n` : '') +
-          (artifacts.transcriptionFailed ? '' : `📄 Transcript: ${publicBase}/${artifacts.r2Prefix}/transcript.txt\n`) +
-          (artifacts.transcriptionFailed ? '' : `🎬 Subtitles: ${publicBase}/${artifacts.r2Prefix}/transcript.srt\n`) +
-          `🔊 Audio: ${publicBase}/${artifacts.r2Prefix}/recording.wav`;
-      } else {
-        r2Note = `\n**Archived:** \`${artifacts.r2Prefix}\``;
-      }
+    if (artifacts.publication?.publicBase) {
+      const publicBase = artifacts.publication.publicBase;
+      const fileUrl = (logical: string): string => {
+        const file = artifacts.publication?.files.find((entry) => entry.logical === logical);
+        return file ? `${publicBase}/${file.key}` : '';
+      };
+      const summaryUrl = fileUrl('summary.md');
+      const transcriptUrl = fileUrl('transcript.txt');
+      const srtUrl = fileUrl('transcript.srt');
+
+      r2Note = `\n\n📁 **Recordings:**\n` +
+        (artifacts.summaryText && summaryUrl ? `📝 Summary: ${summaryUrl}\n` : '') +
+        (!artifacts.transcriptionFailed && transcriptUrl ? `📄 Transcript: ${transcriptUrl}\n` : '') +
+        (!artifacts.transcriptionFailed && srtUrl ? `🎬 Subtitles: ${srtUrl}\n` : '') +
+        `🧾 Manifest (all parts + SHA-256): ${artifacts.manifestUrl}`;
+    } else if (artifacts.publication) {
+      r2Note = `\n**Archived:** \`${artifacts.publication.prefix}\``;
+    } else {
+      r2Note = `\n\n🎧 **Files are stored on the server:** \`${artifacts.sessionDir}\``;
     }
 
     const statusTitle = artifacts.transcriptionFailed ? 'recording saved; transcription failed' : 'transcription complete';
@@ -801,7 +1027,49 @@ export class WorkerManager {
            console.error('[WorkerManager] Failed to fetch requester for DM:', err);
            return null;
          }));
-    if (!target) return;
+    const audioExists = artifacts.audioParts.length > 0 || artifacts.legacyRecording;
+    let audioDelivery: 'not-applicable' | 'not-attempted' | 'complete' | 'partial' =
+      audioExists ? 'not-attempted' : 'not-applicable';
+    let audioMessages = 0;
+    let audioMessagesExpected = 0;
+
+    if (!target) {
+      // No destination is not "partial": it is a distinct, recorded state.
+      await this.writeDeliveryStatus(artifacts.sessionDir, {
+        audioDelivery,
+        audioMessages,
+        audioMessagesExpected,
+        audioParts: artifacts.audioParts.length,
+        legacyRecording: artifacts.legacyRecording,
+        manifest: artifacts.manifestUrl || null,
+        reason: 'no-destination',
+      });
+      return;
+    }
+
+    // Every part gets a direct link, in as many messages as needed. Partial
+    // delivery is recorded and surfaced; it is never reported as complete.
+    if (
+      audioExists &&
+      artifacts.publication?.publicBase &&
+      artifacts.audioLinks.length > 0
+    ) {
+      try {
+        const messages = buildAudioLinkMessages(artifacts.audioLinks, artifacts.manifestUrl);
+        audioMessagesExpected = messages.length;
+        audioMessages = await deliverAudioLinkMessages(async (content) => {
+          await target.send({ content });
+        }, messages);
+        audioDelivery = audioMessages === audioMessagesExpected ? 'complete' : 'partial';
+      } catch (err) {
+        audioDelivery = 'partial';
+        if (err instanceof AudioLinkDeliveryError) {
+          audioMessages = err.delivered;
+          audioMessagesExpected = err.total;
+        }
+        console.error('[WorkerManager] Audio link delivery incomplete:', err);
+      }
+    }
 
     // 1) Main message: summary text + R2 links + small text artifacts. Retry
     //    without attachments if the attachments push it over the size limit, so
@@ -814,6 +1082,28 @@ export class WorkerManager {
         await target.send({ content });
       } catch (err2) {
         console.error('[WorkerManager] Failed to post delivery message even without attachments:', err2);
+      }
+    }
+
+    const statusWrite = await this.writeDeliveryStatus(artifacts.sessionDir, {
+      audioDelivery,
+      audioMessages,
+      audioMessagesExpected,
+      audioParts: artifacts.audioParts.length,
+      legacyRecording: artifacts.legacyRecording,
+      manifest: artifacts.manifestUrl || null,
+      reason: 'delivered',
+    });
+
+    if (audioDelivery === 'partial' || (!statusWrite && audioExists)) {
+      try {
+        await target.send({
+          content:
+            '⚠️ Audio delivery is incomplete. The recording is intact on the server; ' +
+            `see ${artifacts.sessionDir} or the manifest in the archive.`,
+        });
+      } catch (err) {
+        console.error('[WorkerManager] Failed to post the partial-delivery warning:', err);
       }
     }
 
@@ -1050,41 +1340,6 @@ export class WorkerManager {
     console.log(`[WorkerManager] Mixdown complete: ${outputPath} (${(fs.statSync(outputPath).size / 1024 / 1024).toFixed(1)}MB)`);
   }
 
-  private async pcmToWavStream(pcmPath: string, wavPath: string): Promise<void> {
-    const sampleRate = 48000;
-    const channels = 2;
-    const bitsPerSample = 16;
-    const byteRate = sampleRate * channels * (bitsPerSample / 8);
-    const blockAlign = channels * (bitsPerSample / 8);
-    const dataSize = fs.statSync(pcmPath).size;
-
-    const header = Buffer.alloc(44);
-    header.write('RIFF', 0);
-    header.writeUInt32LE(36 + dataSize, 4);
-    header.write('WAVE', 8);
-    header.write('fmt ', 12);
-    header.writeUInt32LE(16, 16);
-    header.writeUInt16LE(1, 20);
-    header.writeUInt16LE(channels, 22);
-    header.writeUInt32LE(sampleRate, 24);
-    header.writeUInt32LE(byteRate, 28);
-    header.writeUInt16LE(blockAlign, 32);
-    header.writeUInt16LE(bitsPerSample, 34);
-    header.write('data', 36);
-    header.writeUInt32LE(dataSize, 40);
-
-    const writeStream = fs.createWriteStream(wavPath);
-    writeStream.write(header);
-
-    await new Promise<void>((resolve, reject) => {
-      const readStream = fs.createReadStream(pcmPath);
-      readStream.pipe(writeStream);
-      writeStream.on('finish', resolve);
-      writeStream.on('error', reject);
-      readStream.on('error', reject);
-    });
-  }
-
   async stopAllActiveSessions(reason: string): Promise<void> {
     const sessions = Array.from(this.sessions.values());
     console.log(`[WorkerManager] Stopping ${sessions.length} active session(s): ${reason}`);
@@ -1227,52 +1482,38 @@ export class WorkerManager {
   private async silenceAutoStop(session: RecordingSession): Promise<void> {
     const channelId = session.channelId;
 
-    // Prevent double-stop if this fires while a manual stop is in progress
-    if (!this.sessions.has(channelId)) return;
-
-    // Clear the timer first to prevent re-entry
-    if (session.silenceCheckTimer) {
-      clearInterval(session.silenceCheckTimer);
-      session.silenceCheckTimer = null;
-    }
-
-    // Snapshot character presentation before close() clears the session state.
-    if (session.liveTranscription) {
-      try {
-        session.finalSpeakerPresentations =
-          session.liveTranscription.getPresentationSnapshot();
-
-        await session.liveTranscription.close();
-      } catch (err) {
-        console.error('[SilenceMonitor] Error closing live transcription:', err);
-      }
-    }
-
     // Capture audio state BEFORE stop() (which may clear internal state)
     const hadAudio = session.worker.hasReceivedAudio();
 
-    // Stop the worker (disconnects from voice)
-    const result = await session.worker.stop();
-    const finalized = this.finalizeStoppedSession(session);
+    // Single-flight teardown shared with the manual stop.
+    const result = await this.stopSession(session, 'silence');
     const sessionDir = result.sessionDir;
 
-    if (!finalized) {
+    if (!result.finalized) {
       console.log(`[SilenceMonitor] Session ${channelId} was already finalized by another stop path`);
       return;
     }
 
     console.log(
       `[SilenceMonitor] Stopped recording in channel ${channelId} ` +
-      `(hadAudio=${hadAudio}, files=${result.files.length})`
+      `(hadAudio=${hadAudio}, files=${result.fileCount})`
     );
 
-    // Clean up the empty recording directory if no audio was ever captured
+    // Never delete a session directory automatically. Mark it instead.
     if (!hadAudio && fs.existsSync(sessionDir)) {
       try {
-        fs.rmSync(sessionDir, { recursive: true, force: true });
-        console.log(`[SilenceMonitor] Cleaned up empty session dir: ${sessionDir}`);
+        fs.writeFileSync(
+          path.join(sessionDir, 'session.empty.json'),
+          JSON.stringify({
+            reason: 'no-audio',
+            channelId,
+            stoppedAt: new Date(session.stoppedAt ?? Date.now()).toISOString(),
+          }, null, 2) + '\n',
+          'utf8',
+        );
+        console.log(`[SilenceMonitor] Marked empty session (kept on disk): ${sessionDir}`);
       } catch (err) {
-        console.error(`[SilenceMonitor] Failed to clean up session dir:`, err);
+        console.error('[SilenceMonitor] Failed to mark empty session:', err);
       }
     }
 
