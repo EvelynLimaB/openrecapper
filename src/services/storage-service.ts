@@ -41,6 +41,13 @@ export interface PublicationResult {
   publicBase: string;
 }
 
+export class FileChangedDuringUploadError extends Error {
+  constructor(readonly logical: string, detail: string) {
+    super(`File changed during upload (${detail}): ${logical}`);
+    this.name = 'FileChangedDuringUploadError';
+  }
+}
+
 export class StorageIntegrityError extends Error {
   constructor(
     readonly key: string,
@@ -376,11 +383,11 @@ export class StorageService {
       );
 
       try {
-        const stat = await handle.stat();
-        if (!stat.isFile()) {
+        const before = await handle.stat();
+        if (!before.isFile()) {
           throw new Error(`Not a regular file: ${entry.logical}`);
         }
-        if (stat.size !== entry.size) {
+        if (before.size !== entry.size) {
           throw new Error(`File changed before upload: ${entry.logical}`);
         }
 
@@ -395,7 +402,9 @@ export class StorageService {
           },
         });
 
-        const source = handle.createReadStream();
+        // Keep the descriptor open so it can be revalidated with fstat after
+        // the read; the finally block closes it.
+        const source = handle.createReadStream({ autoClose: false });
         const output = new PassThrough();
         const finished = pipeline(source, hasher, output);
 
@@ -421,8 +430,24 @@ export class StorageService {
         const sha256 = hash.digest('hex');
 
         if (transmitted !== entry.size) {
-          throw new Error(
-            `Transmitted ${transmitted} bytes, expected ${entry.size}: ${entry.logical}`,
+          throw new FileChangedDuringUploadError(
+            entry.logical,
+            `transmitted ${transmitted} bytes, expected ${entry.size}`,
+          );
+        }
+
+        // The descriptor is the only source of truth: revalidate it after the
+        // read instead of trusting the path metadata from before the upload.
+        const after = await handle.stat();
+        if (
+          after.size !== before.size ||
+          after.mtimeMs !== before.mtimeMs ||
+          after.ino !== before.ino ||
+          after.dev !== before.dev
+        ) {
+          throw new FileChangedDuringUploadError(
+            entry.logical,
+            'size/mtime/inode changed',
           );
         }
 
@@ -475,6 +500,7 @@ export class StorageService {
         return await operation();
       } catch (err) {
         if (err instanceof StorageIntegrityError) throw err;
+        if (err instanceof FileChangedDuringUploadError) throw err;
         lastError = err;
         if (attempt === 3) break;
         console.warn(`[Storage] Upload attempt ${attempt}/3 failed; retrying:`, err);

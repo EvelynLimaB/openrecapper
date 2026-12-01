@@ -3,8 +3,9 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import {
-  StorageService,
+  FileChangedDuringUploadError,
   StorageIntegrityError,
+  StorageService,
 } from '../src/services/storage-service';
 import {
   AmbiguousSessionError,
@@ -18,64 +19,74 @@ function assert(condition: boolean, message: string): void {
   if (!condition) throw new Error(message);
 }
 
-interface RecordedPut {
-  key: string;
-  bytes: number;
+interface StoredObject {
+  bytes: Buffer;
+  contentType: string;
   sha256: string;
 }
 
-function makeFakeClient(options: { failOnKey?: string; failAfterBytes?: number } = {}) {
-  const puts: RecordedPut[] = [];
+interface FakeClient {
+  client: never;
+  objects: Map<string, StoredObject>;
+  puts: Array<{ key: string; bytes: number; sha256: string; contentType: string }>;
+  deletes: string[];
+  state: {
+    failWhen?: (key: string) => boolean;
+    onChunk?: (key: string, total: number) => void;
+  };
+}
+
+function makeFakeClient(): FakeClient {
+  const objects = new Map<string, StoredObject>();
+  const puts: FakeClient['puts'] = [];
+  const deletes: string[] = [];
+  const state: FakeClient['state'] = {};
 
   const client = {
     async send(command: {
       constructor: { name: string };
       input: Record<string, unknown>;
     }) {
-      if (command.constructor.name !== 'PutObjectCommand') return {};
+      const name = command.constructor.name;
+
+      if (name === 'DeleteObjectCommand') {
+        deletes.push(String(command.input.Key));
+        return {};
+      }
+      if (name !== 'PutObjectCommand') return {};
 
       const key = String(command.input.Key);
-
-      if (options.failOnKey && key.includes(options.failOnKey)) {
-        throw new Error('simulated network failure');
+      if (state.failWhen?.(key)) {
+        throw new Error('injected put failure');
       }
 
-      const body = command.input.Body as AsyncIterable<Buffer> | Buffer;
-      const hash = crypto.createHash('sha256');
-      let bytes = 0;
+      const body = command.input.Body as Buffer | AsyncIterable<Buffer>;
+      let bytes: Buffer;
 
       if (Buffer.isBuffer(body)) {
-        hash.update(body);
-        bytes = body.length;
+        bytes = body;
       } else {
+        const chunks: Buffer[] = [];
+        let total = 0;
         for await (const chunk of body) {
-          hash.update(chunk);
-          bytes += chunk.length;
-          if (options.failAfterBytes && bytes >= options.failAfterBytes) {
-            throw new Error('simulated read failure');
-          }
+          const buf = Buffer.from(chunk);
+          chunks.push(buf);
+          total += buf.length;
+          state.onChunk?.(key, total);
         }
+        bytes = Buffer.concat(chunks);
       }
 
-      puts.push({ key, bytes, sha256: hash.digest('hex') });
+      const sha256 = crypto.createHash('sha256').update(bytes).digest('hex');
+      const contentType = String(command.input.ContentType);
+
+      objects.set(key, { bytes, contentType, sha256 });
+      puts.push({ key, bytes: bytes.length, sha256, contentType });
       return {};
     },
   };
 
-  return { client: client as never, puts };
-}
-
-async function seedSession(root: string, name = 'g_1_1000'): Promise<string> {
-  const sessionDir = path.join(root, name);
-  fs.mkdirSync(sessionDir, { recursive: true });
-
-  const pcm = path.join(sessionDir, 'combined.pcm');
-  fs.writeFileSync(pcm, Buffer.alloc(192000 * 2 + 12, 5));
-
-  await writeWavSegments(pcm, sessionDir, { segmentSeconds: 1 });
-  fs.writeFileSync(path.join(sessionDir, 'transcript.txt'), 'hello\n');
-  fs.writeFileSync(path.join(sessionDir, 'metadata.json'), '{}\n');
-  return sessionDir;
+  return { client: client as never, objects, puts, deletes, state };
 }
 
 function readManifest(sessionDir: string) {
@@ -86,152 +97,282 @@ function writeManifest(sessionDir: string, manifest: unknown): void {
   fs.writeFileSync(path.join(sessionDir, MANIFEST_NAME), JSON.stringify(manifest, null, 2));
 }
 
+function remoteManifest(fake: FakeClient, key: string): any {
+  const stored = fake.objects.get(key);
+  if (!stored) throw new Error(`remote manifest not found: ${key}`);
+  return JSON.parse(stored.bytes.toString('utf8'));
+}
+
+interface Seeded {
+  sessionDir: string;
+  pcm: string;
+}
+
+async function seedSession(root: string, name: string): Promise<Seeded> {
+  const sessionDir = path.join(root, name);
+  fs.mkdirSync(sessionDir, { recursive: true });
+
+  const pcm = path.join(sessionDir, 'combined.pcm');
+  fs.writeFileSync(pcm, Buffer.alloc(192000 * 2 + 12, 5));
+
+  await writeWavSegments(pcm, sessionDir, { segmentSeconds: 1 });
+  fs.writeFileSync(path.join(sessionDir, 'transcript.txt'), 'hello\n');
+  fs.writeFileSync(path.join(sessionDir, 'metadata.json'), '{}\n');
+  return { sessionDir, pcm };
+}
+
+function validateRemoteManifest(
+  fake: FakeClient,
+  manifestKey: string,
+  publicationId: string,
+  allowEmptyParts = false,
+): void {
+  const remote = remoteManifest(fake, manifestKey);
+
+  assert(remote.schemaVersion === 1, 'remote schemaVersion');
+  assert(remote.publicationId === publicationId, 'publicationId mismatch');
+  assert(!Number.isNaN(Date.parse(remote.generatedAt)), 'generatedAt invalid');
+  assert(remote.session && typeof remote.session.dirName === 'string', 'session.dirName missing');
+  assert(Array.isArray(remote.files) && remote.files.length > 0, 'files missing');
+  assert(Array.isArray(remote.parts), 'parts missing');
+  if (!allowEmptyParts) {
+    assert(remote.parts.length > 0, 'parts empty');
+  }
+  assert(
+    remote.files.every((file: { logical: string }) => file.logical !== MANIFEST_NAME),
+    'local manifest leaked into the remote file list',
+  );
+
+  for (const file of remote.files) {
+    const stored = fake.objects.get(file.key);
+    assert(Boolean(stored), `missing object for ${file.logical}`);
+    assert(stored!.bytes.length === file.bytes, `size mismatch for ${file.logical}`);
+    assert(stored!.sha256 === file.sha256, `sha mismatch for ${file.logical}`);
+    assert(stored!.contentType === file.contentType, `content-type mismatch for ${file.logical}`);
+  }
+
+  for (const part of remote.parts) {
+    const stored = fake.objects.get(part.key);
+    assert(Boolean(stored), `missing part object ${part.logical}`);
+    const file = remote.files.find((entry: { logical: string }) => entry.logical === part.logical);
+    assert(Boolean(file), `part not present in files: ${part.logical}`);
+    assert(file.sha256 === part.sha256, `part hash differs from file: ${part.logical}`);
+  }
+}
+
 async function main(): Promise<void> {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ocr-upload-'));
 
   try {
-    // 1. Happy path: every part verified, manifest last, unique publication.
-    const sessionDir = await seedSession(root);
-    const fake = makeFakeClient();
-    const storage = new StorageService({ client: fake.client });
+    // 1. First publication: remote manifest is the body actually uploaded.
+    const { sessionDir } = await seedSession(root, 'g_1_1000');
+    const firstFake = makeFakeClient();
+    const firstStorage = new StorageService({ client: firstFake.client });
 
-    const first = await storage.uploadSession(sessionDir, 'Test Meeting');
-    assert(first.publicationId.startsWith('pub-'), 'publication id');
-    assert(first.manifestKey === `${first.prefix}/${MANIFEST_NAME}`, 'manifest key');
-    assert(fake.puts[fake.puts.length - 1].key === first.manifestKey, 'manifest must be last');
+    const first = await firstStorage.uploadSession(sessionDir, 'Test Meeting');
+    assert(firstFake.puts[firstFake.puts.length - 1].key === first.manifestKey, 'manifest not last');
+    validateRemoteManifest(firstFake, first.manifestKey, first.publicationId);
 
-    const audioPuts = fake.puts.filter((put) => put.key.endsWith('.wav'));
-    assert(audioPuts.length === 3, `expected 3 audio parts, got ${audioPuts.length}`);
+    const firstKeys = Array.from(firstFake.objects.keys());
 
-    const manifest = readManifest(sessionDir);
-    for (const part of manifest.audio.parts) {
-      const remote = first.parts.find((entry) => entry.logical === part.file);
-      assert(Boolean(remote), `part not published: ${part.file}`);
-      assert(remote!.sha256 === part.sha256, `uploaded hash differs for ${part.file}`);
-      assert(remote!.key.includes(`/_objects/${first.publicationId}/`), 'part key not versioned');
-    }
-
-    const remoteManifest = JSON.parse(
-      fs.readFileSync(path.join(sessionDir, MANIFEST_NAME), 'utf8'),
-    ) as unknown;
-    assert(Boolean(remoteManifest), 'local manifest missing');
-    assert(first.files.length >= 5, 'remote manifest file list incomplete');
-
-    // 2. A second publication uses different keys and leaves the first intact.
-    const before = new Set(fake.puts.map((put) => put.key));
-    const second = await storage.uploadSession(sessionDir, 'Test Meeting');
+    // 2. Second publication: new publication id and new object keys.
+    const second = await firstStorage.uploadSession(sessionDir, 'Test Meeting');
     assert(second.publicationId !== first.publicationId, 'publication id reused');
     assert(second.manifestKey === first.manifestKey, 'stable manifest key changed');
 
-    const newKeys = fake.puts
-      .map((put) => put.key)
-      .filter((key) => !before.has(key) && !key.endsWith(MANIFEST_NAME));
-    assert(newKeys.length > 0, 'second publication produced no new keys');
+    const newKeys = Array.from(firstFake.objects.keys()).filter((key) => !firstKeys.includes(key));
+    assert(newKeys.length > 0, 'second publication produced no new objects');
     assert(
       newKeys.every((key) => key.includes(`/_objects/${second.publicationId}/`)),
-      'second publication reused or mixed object keys',
+      'second publication reused keys from the first',
     );
+    for (const key of firstKeys) {
+      assert(firstFake.objects.has(key), `first publication object removed: ${key}`);
+    }
+    validateRemoteManifest(firstFake, second.manifestKey, second.publicationId);
 
-    // 3. Integrity mismatch: abort, no manifest, no remote deletion.
-    const corruptRoot = fs.mkdtempSync(path.join(root, 'corrupt-'));
-    const corruptDir = await seedSession(corruptRoot);
-    const corruptManifest = readManifest(corruptDir);
+    // 3. Stable manifest PUT fails: previous manifest and objects survive.
+    const stableBefore = Buffer.from(firstFake.objects.get(second.manifestKey)!.bytes);
+    const keysBefore = Array.from(firstFake.objects.keys());
+
+    firstFake.state.failWhen = (key) => key === second.manifestKey;
+
+    let failedManifest = false;
+    try {
+      await firstStorage.uploadSession(sessionDir, 'Test Meeting');
+    } catch {
+      failedManifest = true;
+    }
+    assert(failedManifest, 'manifest PUT failure must abort');
+
+    const stableAfter = firstFake.objects.get(second.manifestKey)!.bytes;
+    assert(stableAfter.equals(stableBefore), 'previous stable manifest changed');
+
+    for (const key of keysBefore) {
+      assert(firstFake.objects.has(key), `previous object lost after failed publish: ${key}`);
+    }
+
+    const orphanKeys = Array.from(firstFake.objects.keys()).filter((key) => !keysBefore.includes(key));
+    assert(orphanKeys.length > 0, 'failed attempt left no orphan objects to inspect');
+    assert(orphanKeys.every((key) => key.includes('_objects/')), 'orphans outside _objects/');
+    assert(firstFake.deletes.length === 0, 'failed publish must not delete objects');
+
+    firstFake.state.failWhen = undefined;
+
+    // 4. Integrity mismatch: no manifest, no DeleteObject, previous objects intact.
+    const corrupt = await seedSession(root, 'g_1_1001');
+    const corruptManifest = readManifest(corrupt.sessionDir);
     corruptManifest.audio.parts[0].sha256 = 'f'.repeat(64);
-    writeManifest(corruptDir, corruptManifest);
+    writeManifest(corrupt.sessionDir, corruptManifest);
 
     const corruptFake = makeFakeClient();
     const corruptStorage = new StorageService({ client: corruptFake.client });
 
     let integrityFailed = false;
     try {
-      await corruptStorage.uploadSession(corruptDir);
+      await corruptStorage.uploadSession(corrupt.sessionDir);
     } catch (err) {
-      integrityFailed = true;
-      assert(err instanceof StorageIntegrityError, `expected StorageIntegrityError, got ${err}`);
+      integrityFailed = err instanceof StorageIntegrityError;
     }
-    assert(integrityFailed, 'hash mismatch must abort the upload');
+    assert(integrityFailed, 'hash mismatch must throw StorageIntegrityError');
     assert(
       !corruptFake.puts.some((put) => put.key.endsWith(MANIFEST_NAME)),
-      'manifest must not be published after an integrity failure',
+      'manifest published after an integrity failure',
     );
-
-    // 4. Read failure after partial bytes: abort, no manifest.
-    const readRoot = fs.mkdtempSync(path.join(root, 'read-'));
-    const readDir = await seedSession(readRoot);
-    const readFake = makeFakeClient({ failAfterBytes: 10 });
-    const readStorage = new StorageService({ client: readFake.client });
-
-    let readFailed = false;
-    try {
-      await readStorage.uploadSession(readDir);
-    } catch {
-      readFailed = true;
-    }
-    assert(readFailed, 'partial read failure must abort');
-    assert(
-      !readFake.puts.some((put) => put.key.endsWith(MANIFEST_NAME)),
-      'manifest must not be published after a read failure',
-    );
+    assert(corruptFake.deletes.length === 0, 'integrity failure issued DeleteObject');
 
     // 5. Path traversal / absolute / drive / UNC / symlink: zero PUT.
-    const unsafePaths = ['../evil.wav', '/etc/passwd', 'C:/evil.wav', '\\\\server\\share\\evil.wav', 'segments\\..\\evil.wav'];
+    const unsafePaths = [
+      '../evil.wav',
+      '/etc/passwd',
+      'C:/evil.wav',
+      '\\\\server\\share\\evil.wav',
+      'segments\\..\\evil.wav',
+    ];
 
-    for (const unsafe of unsafePaths) {
-      const unsafeRoot = fs.mkdtempSync(path.join(root, 'unsafe-'));
-      const unsafeDir = await seedSession(unsafeRoot);
-      const unsafeManifest = readManifest(unsafeDir);
-      unsafeManifest.audio.parts[0].file = unsafe;
-      writeManifest(unsafeDir, unsafeManifest);
+    for (let index = 0; index < unsafePaths.length; index += 1) {
+      const unsafe = unsafePaths[index];
+      const seeded = await seedSession(root, `g_7_${2000 + index}`);
+      const manifest = readManifest(seeded.sessionDir);
+      manifest.audio.parts[0].file = unsafe;
+      writeManifest(seeded.sessionDir, manifest);
 
-      const unsafeFake = makeFakeClient();
-      const unsafeStorage = new StorageService({ client: unsafeFake.client });
+      const fake = makeFakeClient();
+      const storage = new StorageService({ client: fake.client });
 
       let blocked = false;
       try {
-        await unsafeStorage.uploadSession(unsafeDir);
+        await storage.uploadSession(seeded.sessionDir);
       } catch {
         blocked = true;
       }
-      assert(blocked, `unsafe path must be rejected: ${unsafe}`);
-      assert(unsafeFake.puts.length === 0, `unsafe path reached the network: ${unsafe}`);
+      assert(blocked, `unsafe path accepted: ${unsafe}`);
+      assert(fake.puts.length === 0, `unsafe path reached the network: ${unsafe}`);
     }
 
-    // Symlink inside the session.
-    const linkRoot = fs.mkdtempSync(path.join(root, 'link-'));
-    const linkDir = await seedSession(linkRoot);
-    const linkManifest = readManifest(linkDir);
-    const generation = linkManifest.audio.generation as string;
-    const outside = path.join(linkRoot, 'outside.wav');
+    // Symlink in the final component.
+    const linkSeeded = await seedSession(root, 'g_3_1000');
+    const linkManifest = readManifest(linkSeeded.sessionDir);
+    const linkGeneration = linkManifest.audio.generation as string;
+    const outside = path.join(root, 'outside.wav');
     fs.writeFileSync(outside, Buffer.alloc(64));
-    const linkPath = path.join(linkDir, 'segments', generation, 'evil.wav');
+    const linkPath = path.join(linkSeeded.sessionDir, 'segments', linkGeneration, 'evil.wav');
 
     let symlinkCreated = false;
     try {
       fs.symlinkSync(outside, linkPath, 'file');
       symlinkCreated = true;
     } catch {
-      console.log('   (symlink test skipped: creating links requires privileges on this host)');
+      console.log('   (symlink final-component test skipped: no privilege on this host)');
     }
 
     if (symlinkCreated) {
-      linkManifest.audio.parts[0].file = `segments/${generation}/evil.wav`;
-      writeManifest(linkDir, linkManifest);
+      linkManifest.audio.parts[0].file = `segments/${linkGeneration}/evil.wav`;
+      writeManifest(linkSeeded.sessionDir, linkManifest);
 
-      const linkFake = makeFakeClient();
-      const linkStorage = new StorageService({ client: linkFake.client });
+      const fake = makeFakeClient();
+      const storage = new StorageService({ client: fake.client });
       let blocked = false;
       try {
-        await linkStorage.uploadSession(linkDir);
+        await storage.uploadSession(linkSeeded.sessionDir);
       } catch {
         blocked = true;
       }
-      assert(blocked, 'symlink must be rejected');
-      assert(linkFake.puts.length === 0, 'symlink reached the network');
+      assert(blocked, 'final-component symlink accepted');
+      assert(fake.puts.length === 0, 'final-component symlink reached the network');
     }
 
-    // 6. Invalid manifest: fail before any PUT.
-    const invalidRoot = fs.mkdtempSync(path.join(root, 'invalid-'));
-    const invalidDir = path.join(invalidRoot, 'g_1_1000');
+    // Symlink in an intermediate component.
+    const dirSeeded = await seedSession(root, 'g_4_1000');
+    const dirManifest = readManifest(dirSeeded.sessionDir);
+    const dirGeneration = dirManifest.audio.generation as string;
+    const outsideDir = path.join(root, 'outside-dir');
+    fs.mkdirSync(outsideDir, { recursive: true });
+    fs.writeFileSync(path.join(outsideDir, 'evil.wav'), Buffer.alloc(64));
+    const linkDirPath = path.join(dirSeeded.sessionDir, 'segments', dirGeneration, 'linkdir');
+
+    let dirLinkCreated = false;
+    try {
+      fs.symlinkSync(outsideDir, linkDirPath, 'dir');
+      dirLinkCreated = true;
+    } catch {
+      console.log('   (symlink intermediate-component test skipped: no privilege on this host)');
+    }
+
+    if (dirLinkCreated) {
+      dirManifest.audio.parts[0].file = `segments/${dirGeneration}/linkdir/evil.wav`;
+      writeManifest(dirSeeded.sessionDir, dirManifest);
+
+      const fake = makeFakeClient();
+      const storage = new StorageService({ client: fake.client });
+      let blocked = false;
+      try {
+        await storage.uploadSession(dirSeeded.sessionDir);
+      } catch {
+        blocked = true;
+      }
+      assert(blocked, 'intermediate-component symlink accepted');
+      assert(fake.puts.length === 0, 'intermediate-component symlink reached the network');
+    }
+
+    // 6. File changed during upload (append / truncate).
+    for (const [modeIndex, mode] of (['append', 'truncate'] as const).entries()) {
+      const seeded = await seedSession(root, `g_2_${1000 + modeIndex}`);
+      const manifest = readManifest(seeded.sessionDir);
+      const partFile = path.join(seeded.sessionDir, manifest.audio.parts[0].file);
+
+      const fake = makeFakeClient();
+      let mutated = false;
+      fake.state.onChunk = (key, total) => {
+        if (mutated) return;
+        if (!key.endsWith('.wav') || total <= 0) return;
+        mutated = true;
+        if (mode === 'append') {
+          fs.appendFileSync(partFile, Buffer.alloc(4, 1));
+        } else {
+          fs.truncateSync(partFile, 10);
+        }
+      };
+
+      const storage = new StorageService({ client: fake.client });
+      let changedFailed = false;
+      try {
+        await storage.uploadSession(seeded.sessionDir);
+      } catch (err) {
+        changedFailed = err instanceof FileChangedDuringUploadError;
+      }
+
+      assert(mutated, `mutation hook did not run (${mode})`);
+      assert(changedFailed, `file change during upload not detected (${mode})`);
+      assert(
+        !fake.puts.some((put) => put.key.endsWith(MANIFEST_NAME)),
+        `manifest published after a changed file (${mode})`,
+      );
+      assert(fake.deletes.length === 0, `changed file triggered DeleteObject (${mode})`);
+    }
+
+    // 7. Invalid manifest: fail before any PUT.
+    const invalidDir = path.join(root, 'invalid_1_1000');
     fs.mkdirSync(invalidDir, { recursive: true });
     fs.writeFileSync(path.join(invalidDir, MANIFEST_NAME), '{not json');
     fs.writeFileSync(path.join(invalidDir, 'combined.pcm'), Buffer.alloc(1000));
@@ -247,23 +388,22 @@ async function main(): Promise<void> {
     assert(invalidBlocked, 'invalid manifest must throw ManifestInvalidError');
     assert(invalidFake.puts.length === 0, 'invalid manifest reached the network');
 
-    // 7. Ambiguous session: manifest + recording.wav.
-    const ambiguousRoot = fs.mkdtempSync(path.join(root, 'ambiguous-'));
-    const ambiguousDir = await seedSession(ambiguousRoot);
-    fs.writeFileSync(path.join(ambiguousDir, LEGACY_WAV_NAME), Buffer.alloc(128));
+    // 8. Ambiguous session.
+    const ambiguous = await seedSession(root, 'g_5_1000');
+    fs.writeFileSync(path.join(ambiguous.sessionDir, LEGACY_WAV_NAME), Buffer.alloc(128));
 
     const ambiguousFake = makeFakeClient();
     const ambiguousStorage = new StorageService({ client: ambiguousFake.client });
     let ambiguousBlocked = false;
     try {
-      await ambiguousStorage.uploadSession(ambiguousDir);
+      await ambiguousStorage.uploadSession(ambiguous.sessionDir);
     } catch (err) {
       ambiguousBlocked = err instanceof AmbiguousSessionError;
     }
     assert(ambiguousBlocked, 'ambiguous session must throw AmbiguousSessionError');
     assert(ambiguousFake.puts.length === 0, 'ambiguous session reached the network');
 
-    // 8. Legacy session: recording.wav + documents, never segments/.
+    // 9. Legacy session: recording.wav + documents, never segments/.
     const legacyDir = path.join(root, 'legacy_1_1000');
     fs.mkdirSync(legacyDir, { recursive: true });
     fs.writeFileSync(path.join(legacyDir, LEGACY_WAV_NAME), Buffer.alloc(2048, 1));
@@ -283,8 +423,14 @@ async function main(): Promise<void> {
       legacyPublication.files.every((file) => !file.logical.startsWith('segments/')),
       'legacy publication lists segments',
     );
+    validateRemoteManifest(
+      legacyFake,
+      legacyPublication.manifestKey,
+      legacyPublication.publicationId,
+      true,
+    );
 
-    console.log('✅ storage upload: versioned publications, streaming hashes, validation, legacy isolation');
+    console.log('✅ storage upload: remote manifest body, versioned keys, descriptor integrity, path safety');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
