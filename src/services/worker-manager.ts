@@ -329,6 +329,19 @@ export class WorkerManager {
       };
       this.sessions.set(options.channelId, session);
 
+      // Seed the DM's label timeline with the mode active at session start.
+      // Without this the pre-switch utterances have no timeline entry and the
+      // transcript falls back to whatever mode was left selected at `/stop`.
+      const seededDm = CharacterModeService.resolveDm(options.guildId).userId;
+      if (seededDm) {
+        CharacterModeService.seedTimeline(
+          options.guildId,
+          options.channelId,
+          seededDm,
+          sessionStartedAt,
+        );
+      }
+
       // The session is authoritative before interaction controls are published.
       if (liveTranscription) {
         await liveTranscription.postCharacterModePanel();

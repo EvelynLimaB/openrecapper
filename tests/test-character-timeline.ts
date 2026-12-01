@@ -391,6 +391,156 @@ async function testPipelineApplication(): Promise<void> {
   }
 }
 
+/**
+ * The session-start seed: the label active when recording began must land on
+ * the timeline even though the DM never pressed a button, and it must not
+ * override a switch that happened afterwards.
+ */
+function testSeedTimeline(): void {
+  console.log('\nSeed timeline at session start:');
+  const guildId = 'guild-seed';
+  const voiceChannelId = 'voice-seed';
+  const dmUserId = 'dm-test';
+  const t0 = 1_650_000_000_000;
+  const realNow = Date.now;
+
+  try {
+    CharacterModeService.clearSession(guildId, voiceChannelId);
+
+    CharacterModeService.seedTimeline(guildId, voiceChannelId, dmUserId, t0);
+
+    let entries = CharacterModeService.getTimelineSnapshot(
+      guildId,
+      voiceChannelId,
+    ).get(dmUserId);
+
+    assert(
+      Array.isArray(entries) && entries.length === 1,
+      'seedTimeline creates exactly one entry',
+    );
+    assert(
+      entries[0].at === t0,
+      'Seed entry uses exactly the `at` it was given (not Date.now())',
+    );
+    assert(
+      entries[0].label === 'DM / Narrador' && entries[0].color === '#FFFFFF',
+      'Seed entry carries the default DM presentation',
+    );
+
+    CharacterModeService.seedTimeline(
+      guildId,
+      voiceChannelId,
+      dmUserId,
+      t0 + 5_000,
+    );
+    entries = CharacterModeService.getTimelineSnapshot(
+      guildId,
+      voiceChannelId,
+    ).get(dmUserId);
+
+    assert(
+      entries.length === 1 && entries[0].at === t0,
+      'Seeding again does not add a duplicate entry',
+    );
+
+    // A non-DM user never owns a label timeline.
+    CharacterModeService.seedTimeline(
+      guildId,
+      voiceChannelId,
+      'player-x',
+      t0,
+    );
+    assert(
+      !CharacterModeService.getTimelineSnapshot(guildId, voiceChannelId).has(
+        'player-x',
+      ),
+      'seedTimeline ignores non-DM users',
+    );
+
+    // DM switches to Kasane 60s into the session (setMode stamps Date.now()).
+    Date.now = () => t0 + 60_000;
+    CharacterModeService.setMode(
+      guildId,
+      voiceChannelId,
+      dmUserId,
+      'character',
+      'Kasane',
+    );
+    Date.now = realNow;
+
+    entries = CharacterModeService.getTimelineSnapshot(
+      guildId,
+      voiceChannelId,
+    ).get(dmUserId);
+
+    assert(
+      entries.length === 2 && entries[1].label === 'Kasane',
+      'The post-seed switch appends a second entry',
+    );
+
+    // `speakerName` mirrors the production bug: it is the FINAL presentation
+    // (Kasane), so only the timeline can recover the earlier DM label.
+    const track = {
+      filePath: 'seed.pcm',
+      userId: dmUserId,
+      speakerName: 'Kasane',
+      startedAt: t0,
+      characterTimeline: entries,
+    };
+
+    assert(
+      resolveSegmentSpeaker(track, t0, 5) === 'DM / Narrador',
+      'Speech at start+5s resolves to DM / Narrador, not the final label',
+    );
+    assert(
+      resolveSegmentSpeaker(track, t0, 70) === 'Kasane',
+      'Speech at start+70s resolves to Kasane',
+    );
+  } finally {
+    Date.now = realNow;
+    CharacterModeService.clearSession(guildId, voiceChannelId);
+  }
+
+  // No DM configured at all: nothing is recorded and the old fallback stands.
+  const { Config } = require('../src/config');
+  const savedDmUserIds = Config.CHARACTER_DM_USER_IDS;
+  const noDmGuildId = 'guild-seed-no-dm';
+
+  try {
+    Config.CHARACTER_DM_USER_IDS = [];
+    CharacterModeService.clearSession(noDmGuildId, voiceChannelId);
+
+    CharacterModeService.seedTimeline(
+      noDmGuildId,
+      voiceChannelId,
+      'someone',
+      t0,
+    );
+
+    assert(
+      CharacterModeService.getTimelineSnapshot(noDmGuildId, voiceChannelId)
+        .size === 0,
+      'Without a configured DM, seedTimeline records no entry',
+    );
+    assert(
+      resolveSegmentSpeaker(
+        {
+          filePath: 'no-dm.pcm',
+          userId: 'someone',
+          speakerName: 'Fallback Name',
+          startedAt: t0,
+        },
+        t0,
+        5,
+      ) === 'Fallback Name',
+      'Without a configured DM, resolution keeps the previous fallback',
+    );
+  } finally {
+    Config.CHARACTER_DM_USER_IDS = savedDmUserIds;
+    CharacterModeService.clearSession(noDmGuildId, voiceChannelId);
+  }
+}
+
 async function main(): Promise<void> {
   testTimelineProgression();
   testBoundarySwitch();
@@ -399,6 +549,7 @@ async function main(): Promise<void> {
   testTrackIsolationWithOffsets();
   testUserTimelineIsolation();
   testModeServiceTimeline();
+  testSeedTimeline();
   await testPipelineApplication();
   console.log('\nCharacter timeline tests passed.');
 }

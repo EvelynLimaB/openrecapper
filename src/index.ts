@@ -18,6 +18,7 @@ import { startScheduler, stopScheduler } from './services/scheduler';
 import { loadGrapevineConfig, handleReactionAdd } from './services/grapevine-service';
 import { runStartupHealthChecks } from './services/health-check';
 import { startCleanupScheduler } from './services/recording-cleanup';
+import { startControlBridge } from './services/control-bridge';
 
 validateConfig();
 
@@ -89,6 +90,10 @@ client.on(Events.MessageReactionAdd, async (reaction: MessageReaction | PartialM
     console.error('[Grapevine] Unhandled error in reaction handler:', err);
   }
 });
+
+// Low-latency character switching for the GM: HMAC-signed webhook commands in a
+// private channel. No-op unless CONTROL_CHANNEL_ID + CONTROL_SECRET are set.
+startControlBridge(client);
 
 client.on(Events.InteractionCreate, async (interaction: Interaction) => {
   console.log(`[Interaction] Received: type=${interaction.type} id=${interaction.id}`);

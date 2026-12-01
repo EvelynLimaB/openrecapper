@@ -115,6 +115,11 @@ export const Config = {
   ISSUE_CC_USER_IDS: process.env.ISSUE_CC_USER_IDS || '',
   // Live RPG character presentation. Empty = feature disabled.
   CHARACTER_DM_USER_IDS: characterDmUserIds,
+  // Control bridge: a trusted local app posts HMAC-signed commands to a private
+  // channel so the GM can switch labels with a hotkey without Discord latency.
+  // Both must be set for the feature to start; empty = disabled.
+  CONTROL_CHANNEL_ID: process.env.CONTROL_CHANNEL_ID || '',
+  CONTROL_SECRET: process.env.CONTROL_SECRET || '',
   // Discord text channels used by live RPG presentation. Names are configurable.
   LIVE_CAPTIONS_CHANNEL_NAME: process.env.LIVE_CAPTIONS_CHANNEL_NAME || 'legendas',
   TRANSCRIPT_CHANNEL_NAME: process.env.TRANSCRIPT_CHANNEL_NAME || 'transcrição',

@@ -71,6 +71,48 @@ const DM_COLOR = '#FFFFFF';
 const DEFAULT_COLOR = '#95A5A6';
 const NPC_NAME = 'npc';
 const PLAYER_NONE_VALUE = 'none';
+const MAX_DYNAMIC_NAME_LENGTH = 40;
+const CONTROL_CHARACTER_PATTERN = /[\u0000-\u001F\u007F]/;
+
+// Deterministic fallback colours for characters registered without an explicit
+// (or a valid) `#RRGGBB`. Indexing by a name hash keeps the same name the same
+// colour across restarts without persisting anything.
+const DYNAMIC_COLOR_PALETTE = [
+  '#1ABC9C',
+  '#9B59B6',
+  '#34495E',
+  '#16A085',
+  '#27AE60',
+  '#2980B9',
+  '#8E44AD',
+  '#2C3E50',
+  '#F39C12',
+  '#D35400',
+  '#C0392B',
+  '#BDC3C7',
+];
+
+function normalizeCharacterKey(name: string): string {
+  return name.trim().toLocaleLowerCase();
+}
+
+function normalizeHexColor(color: string | undefined): string | null {
+  if (!color) return null;
+
+  const hex = color.trim().replace(/^#/, '');
+
+  return /^[0-9A-Fa-f]{6}$/.test(hex) ? `#${hex.toUpperCase()}` : null;
+}
+
+function defaultDynamicColor(name: string): string {
+  let hash = 0;
+
+  for (let index = 0; index < name.length; index += 1) {
+    hash = (hash * 31 + name.charCodeAt(index)) >>> 0;
+  }
+
+  return DYNAMIC_COLOR_PALETTE[hash % DYNAMIC_COLOR_PALETTE.length];
+}
 
 const BUTTON_PREFIX = 'ocr:character-mode:';
 const MAX_BUTTONS_PER_ROW = 5;
@@ -87,6 +129,17 @@ export class CharacterModeService {
    * the live panels keeps working unchanged.
    */
   private static timelines = new Map<string, CharacterTimelineEntry[]>();
+
+  /**
+   * Characters registered at runtime by the control bridge's `add` command,
+   * keyed by lower-cased name so lookups stay case-insensitive.
+   *
+   * Phase 1 keeps them in process memory only: they live as long as the bot
+   * process, and `clearSession` deliberately does NOT drop them, so an impromptu
+   * NPC added once survives later recordings. Persisting them (disk store, panel
+   * buttons) is a later phase.
+   */
+  private static dynamicCharacters = new Map<string, CharacterDefinition>();
 
   /**
    * DM resolution is per-guild: a guild's `/dm set` value wins, otherwise the
@@ -129,10 +182,31 @@ export class CharacterModeService {
     return [...Config.CHARACTER_DM_USER_IDS];
   }
 
+  /**
+   * Configured characters plus runtime-registered ones, de-duplicated by
+   * lower-cased name. A dynamic character shadows a configured one with the same
+   * name (dynamic lookups take precedence in `getCharacter` too), and keeps the
+   * configured entry's position so panel ordering stays stable.
+   */
   static getCharacters(): CharacterDefinition[] {
-    return Config.CHARACTER_DEFINITIONS.map((character) => ({
-      ...character,
-    }));
+    const characters: CharacterDefinition[] = [];
+    const seen = new Set<string>();
+
+    for (const configured of Config.CHARACTER_DEFINITIONS) {
+      const key = normalizeCharacterKey(configured.name);
+      const dynamic = this.dynamicCharacters.get(key);
+
+      characters.push({ ...(dynamic ?? configured) });
+      seen.add(key);
+    }
+
+    for (const [key, character] of this.dynamicCharacters) {
+      if (!seen.has(key)) {
+        characters.push({ ...character });
+      }
+    }
+
+    return characters;
   }
 
   static getPlayerCharacters(): CharacterDefinition[] {
@@ -142,14 +216,73 @@ export class CharacterModeService {
     );
   }
 
+  /**
+   * Case-insensitive lookup. Runtime-registered characters win over the
+   * configured list; the public signature is unchanged so every existing caller
+   * keeps working.
+   */
   static getCharacter(name: string): CharacterDefinition | null {
-    const normalized = name.trim().toLocaleLowerCase();
+    const normalized = normalizeCharacterKey(name);
+    const dynamic = this.dynamicCharacters.get(normalized);
+
+    if (dynamic) {
+      return { ...dynamic };
+    }
 
     return (
       Config.CHARACTER_DEFINITIONS.find(
         (character) =>
-          character.name.trim().toLocaleLowerCase() === normalized,
+          normalizeCharacterKey(character.name) === normalized,
       ) ?? null
+    );
+  }
+
+  /**
+   * Register (or update) a runtime character, used by the control bridge.
+   *
+   * - name: trimmed, 1..40 characters, no control characters.
+   * - color: `#RRGGBB` (the `#` is optional); anything else falls back to a
+   *   deterministic palette colour.
+   * - idempotent: the same name updates the colour instead of duplicating.
+   *
+   * Returns the stored character, or null when the name is invalid. Names that
+   * already exist in the config are allowed and take precedence from then on.
+   */
+  static registerDynamicCharacter(
+    name: string,
+    color?: string,
+  ): CharacterDefinition | null {
+    const trimmed = typeof name === 'string' ? name.trim() : '';
+
+    if (
+      !trimmed ||
+      trimmed.length > MAX_DYNAMIC_NAME_LENGTH ||
+      CONTROL_CHARACTER_PATTERN.test(trimmed)
+    ) {
+      return null;
+    }
+
+    const key = normalizeCharacterKey(trimmed);
+    const existing = this.dynamicCharacters.get(key);
+    const resolvedColor =
+      normalizeHexColor(color) ??
+      existing?.color ??
+      defaultDynamicColor(key);
+
+    const character: CharacterDefinition = {
+      name: trimmed,
+      color: resolvedColor,
+    };
+
+    this.dynamicCharacters.set(key, character);
+
+    return { ...character };
+  }
+
+  /** Runtime characters currently registered (a copy; safe to mutate). */
+  static getDynamicCharacters(): CharacterDefinition[] {
+    return Array.from(this.dynamicCharacters.values()).map(
+      (character) => ({ ...character }),
     );
   }
 
@@ -239,6 +372,51 @@ export class CharacterModeService {
     }
 
     return { ...next };
+  }
+
+  /**
+   * Record the label the DM starts a session with.
+   *
+   * `setMode` only appends when a mode *changes*, so a session that begins in
+   * the default `dm` mode had no entry at all and utterances recorded before
+   * the first switch fell back to the final transcript label (the mode active
+   * when `/stop` ran). Seeding the timeline at the session start fixes that.
+   *
+   * - Only the DM manages labels; other users are ignored.
+   * - Idempotent: an existing timeline for the session key is never touched, so
+   *   calling it again (or after the DM already pressed a button) is a no-op.
+   * - `at` is used verbatim (the caller passes the recording's `startedAt`) so
+   *   the seed and the utterance timestamps share one clock.
+   */
+  static seedTimeline(
+    guildId: string,
+    voiceChannelId: string,
+    userId: string,
+    at: number,
+  ): void {
+    if (!this.isDmUser(userId, guildId)) {
+      return;
+    }
+
+    const key = this.sessionKey(
+      guildId,
+      voiceChannelId,
+      userId,
+    );
+
+    if ((this.timelines.get(key)?.length ?? 0) > 0) {
+      return;
+    }
+
+    const mode = this.getMode(guildId, voiceChannelId, userId);
+    const presentation = this.presentationForMode(
+      mode.mode,
+      mode.characterName,
+    ) ?? { label: 'DM / Narrador', color: DM_COLOR };
+
+    this.timelines.set(key, [
+      { at, label: presentation.label, color: presentation.color },
+    ]);
   }
 
   /**
