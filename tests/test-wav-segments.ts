@@ -11,6 +11,7 @@ import {
   ManifestInvalidError,
   SessionContentMismatchError,
   classifySession,
+  validateManifestCoverage,
   writeWavSegments,
 } from '../src/services/wav-segments';
 import { acquireSessionLock } from '../src/services/session-lock';
@@ -37,6 +38,10 @@ function readHeader(file: string) {
 
 function readManifest(sessionDir: string) {
   return JSON.parse(fs.readFileSync(path.join(sessionDir, MANIFEST_NAME), 'utf8'));
+}
+
+function writeManifest(sessionDir: string, manifest: unknown): void {
+  fs.writeFileSync(path.join(sessionDir, MANIFEST_NAME), JSON.stringify(manifest, null, 2));
 }
 
 function seedSession(root: string): { sessionDir: string; pcm: string; rawBytes: number } {
@@ -247,6 +252,55 @@ async function main(): Promise<void> {
       }
       assert(blocked, 'concurrent generation was not refused');
       assert(!fs.existsSync(path.join(lockedRoot, MANIFEST_NAME)), 'locked run published a manifest');
+    }
+
+    // 6e. Manifest coverage: incomplete or inconsistent segment lists are
+    // rejected before reuse or publication.
+    {
+      const mutations: Array<{ name: string; mutate: (manifest: any) => void }> = [
+        { name: 'remove first segment', mutate: (m) => m.audio.parts.shift() },
+        { name: 'remove middle segment', mutate: (m) => m.audio.parts.splice(1, 1) },
+        { name: 'remove last segment', mutate: (m) => m.audio.parts.pop() },
+        { name: 'duplicate an entry', mutate: (m) => m.audio.parts.push({ ...m.audio.parts[0] }) },
+        { name: 'reorder entries', mutate: (m) => { const [a, b] = [m.audio.parts[0], m.audio.parts[1]]; m.audio.parts[0] = b; m.audio.parts[1] = a; } },
+        { name: 'change alignedBytes', mutate: (m) => { m.audio.alignedBytes += FRAME_BYTES; } },
+        { name: 'change discardedBytes', mutate: (m) => { m.audio.discardedBytes += 1; } },
+        { name: 'zero alignedBytes', mutate: (m) => { m.audio.alignedBytes = 0; } },
+        { name: 'inconsistent duration', mutate: (m) => { m.audio.parts[0].durationMs += 1000; } },
+        { name: 'sum mismatch', mutate: (m) => { m.audio.parts[0].bytes += FRAME_BYTES; } },
+      ];
+
+      for (const [mutationIndex, mutation] of mutations.entries()) {
+        const coverageDir = path.join(root, `coverage_${mutationIndex}_1000`);
+        fs.mkdirSync(coverageDir, { recursive: true });
+        const coveragePcm = path.join(coverageDir, 'combined.pcm');
+        fs.writeFileSync(coveragePcm, Buffer.alloc(192000 * 3, 8));
+        const valid = await writeWavSegments(coveragePcm, coverageDir, { segmentSeconds: 1 });
+
+        const manifest = readManifest(coverageDir);
+        mutation.mutate(manifest);
+        writeManifest(coverageDir, manifest);
+
+        assert(
+          validateManifestCoverage(manifest) !== null,
+          `mutation not detected by the validator: ${mutation.name}`,
+        );
+
+        let failed = false;
+        try {
+          await writeWavSegments(coveragePcm, coverageDir, { segmentSeconds: 1 });
+        } catch {
+          failed = true;
+        }
+        assert(failed, `writeWavSegments accepted an incomplete manifest: ${mutation.name}`);
+
+        for (const part of valid.parts) {
+          assert(
+            fs.existsSync(path.join(coverageDir, part.file)),
+            `generation removed on rejection: ${mutation.name}`,
+          );
+        }
+      }
     }
 
     // 7. Legacy session: no generation, explicit refusal.

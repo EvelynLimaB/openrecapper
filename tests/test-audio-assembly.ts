@@ -2,7 +2,11 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { assembleAudio } from '../src/services/audio-assembly';
-import { LEGACY_WAV_NAME, MANIFEST_NAME } from '../src/services/wav-segments';
+import {
+  LEGACY_WAV_NAME,
+  MANIFEST_NAME,
+  writeWavSegments,
+} from '../src/services/wav-segments';
 
 function assert(condition: boolean, message: string): void {
   if (!condition) throw new Error(message);
@@ -97,31 +101,16 @@ async function main(): Promise<void> {
     assert(Boolean(invalid.manifestError), 'invalid manifest error missing');
     assert(!fs.existsSync(path.join(invalidDir, 'segments')), 'invalid session was written');
 
-    // 6. Ambiguous session: error, no parts, no writes.
+    // 6. Ambiguous session: a VALID v2 manifest plus recording.wav.
     const ambiguousDir = path.join(root, 'ambiguous');
     fs.mkdirSync(ambiguousDir);
-    fs.writeFileSync(path.join(ambiguousDir, MANIFEST_NAME), JSON.stringify({
-      schemaVersion: 2,
-      audio: {
-        format: 'pcm_s16le_48k_stereo',
-        combinedPcm: 'combined.pcm',
-        sourceBytes: 0,
-        alignedBytes: 0,
-        discardedBytes: 0,
-        segmentSeconds: 1800,
-        sourceSha256: 'a'.repeat(64),
-        generation: 'gen-x-y',
-        parts: [
-          {
-            file: 'segments/gen-x-y/recording-001.wav',
-            startMs: 0,
-            durationMs: 0,
-            bytes: 0,
-            sha256: 'b'.repeat(64),
-          },
-        ],
-      },
-    }));
+    const ambiguousPcm = path.join(ambiguousDir, 'combined.pcm');
+    fs.writeFileSync(ambiguousPcm, Buffer.alloc(192000, 1));
+    await writeWavSegments(ambiguousPcm, ambiguousDir, { segmentSeconds: 1 });
+    const ambiguousManifestBefore = fs.readFileSync(
+      path.join(ambiguousDir, MANIFEST_NAME),
+      'utf8',
+    );
     fs.writeFileSync(path.join(ambiguousDir, LEGACY_WAV_NAME), Buffer.alloc(64));
     const ambiguous = await assembleAudio({
       files: [],
@@ -132,7 +121,10 @@ async function main(): Promise<void> {
     });
     assert(ambiguous.parts.length === 0, 'ambiguous session produced parts');
     assert(ambiguous.manifestError === 'ambiguous', 'ambiguous error missing');
-    assert(!fs.existsSync(path.join(ambiguousDir, 'segments')), 'ambiguous session was written');
+    assert(
+      fs.readFileSync(path.join(ambiguousDir, MANIFEST_NAME), 'utf8') === ambiguousManifestBefore,
+      'ambiguous session changed its manifest',
+    );
 
     console.log('✅ audio assembly: failure isolation, secondary write isolation, legacy/invalid/ambiguous');
   } finally {

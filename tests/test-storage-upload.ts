@@ -652,6 +652,53 @@ async function main(): Promise<void> {
       assert(fake.deletes.length === 0, 'interrupted upload issued DeleteObject');
     }
 
+    // 16. Incomplete manifest coverage: no publication, stable pointer intact.
+    {
+      const mutations: Array<{ name: string; mutate: (manifest: any) => void }> = [
+        { name: 'missing first part', mutate: (m) => m.audio.parts.shift() },
+        { name: 'missing middle part', mutate: (m) => m.audio.parts.splice(1, 1) },
+        { name: 'missing last part', mutate: (m) => m.audio.parts.pop() },
+        { name: 'duplicated part', mutate: (m) => m.audio.parts.push({ ...m.audio.parts[0] }) },
+        { name: 'reordered parts', mutate: (m) => { const [a, b] = [m.audio.parts[0], m.audio.parts[1]]; m.audio.parts[0] = b; m.audio.parts[1] = a; } },
+        { name: 'alignedBytes changed', mutate: (m) => { m.audio.alignedBytes += 4; } },
+        { name: 'discardedBytes changed', mutate: (m) => { m.audio.discardedBytes += 1; } },
+        { name: 'sum mismatch', mutate: (m) => { m.audio.parts[0].bytes += 4; } },
+      ];
+
+      for (const [index, mutation] of mutations.entries()) {
+        const seeded = await seedSession(root, `g_14_${1000 + index}`);
+        const fake = makeFakeClient();
+        const storage = new StorageService({ client: fake.client });
+
+        const first = await storage.uploadSession(seeded.sessionDir);
+        const stableBefore = Buffer.from(fake.objects.get(first.manifestKey)!.bytes);
+        const keysBefore = Array.from(fake.objects.keys());
+        const putsBefore = fake.puts.length;
+
+        const manifest = readManifest(seeded.sessionDir);
+        mutation.mutate(manifest);
+        writeManifest(seeded.sessionDir, manifest);
+
+        let failed = false;
+        try {
+          await storage.uploadSession(seeded.sessionDir);
+        } catch (err) {
+          failed = err instanceof ManifestInvalidError;
+        }
+
+        assert(failed, `incomplete manifest was published: ${mutation.name}`);
+        assert(
+          fake.objects.get(first.manifestKey)!.bytes.equals(stableBefore),
+          `stable pointer changed: ${mutation.name}`,
+        );
+        for (const key of keysBefore) {
+          assert(fake.objects.has(key), `previous object removed: ${mutation.name}`);
+        }
+        assert(fake.puts.length === putsBefore, `new objects uploaded: ${mutation.name}`);
+        assert(fake.deletes.length === 0, `DeleteObject issued: ${mutation.name}`);
+      }
+    }
+
     console.log('✅ storage upload: remote manifest body, versioned keys, descriptor integrity, path safety');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

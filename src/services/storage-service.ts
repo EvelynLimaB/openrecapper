@@ -11,6 +11,7 @@ import {
   MANIFEST_NAME,
   ManifestInvalidError,
   classifySession,
+  validateManifestCoverage,
 } from './wav-segments';
 import { withSessionLock } from './session-lock';
 
@@ -274,6 +275,11 @@ export class StorageService {
     sessionDir: string,
     manifest: import('./wav-segments').Manifest,
   ): Promise<void> {
+    const coverage = validateManifestCoverage(manifest);
+    if (coverage) {
+      throw new ManifestInvalidError(sessionDir, coverage);
+    }
+
     const logical = manifest.audio.combinedPcm;
 
     if (

@@ -356,6 +356,68 @@ function isManifestShape(value: unknown): value is Manifest {
 }
 
 /**
+ * Structural coverage check for a manifest. Returns a reason string when the
+ * manifest cannot describe the complete aligned PCM, or null when it is sound.
+ *
+ * This is intentionally independent of the filesystem: it validates the
+ * arithmetic, ordering and generation binding. File size/hash checks happen in
+ * manifestPartsAreValid/upload.
+ */
+export function validateManifestCoverage(manifest: Manifest): string | null {
+  const audio = manifest.audio;
+
+  const isSafeInteger = (value: unknown): value is number =>
+    typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+
+  if (!isSafeInteger(audio.sourceBytes)) return 'sourceBytes is not a safe integer';
+  if (!isSafeInteger(audio.alignedBytes)) return 'alignedBytes is not a safe integer';
+  if (!isSafeInteger(audio.discardedBytes)) return 'discardedBytes is not a safe integer';
+  if (typeof audio.segmentSeconds !== 'number' || !Number.isFinite(audio.segmentSeconds) || audio.segmentSeconds <= 0) {
+    return 'segmentSeconds is invalid';
+  }
+
+  if (audio.alignedBytes <= 0) return 'alignedBytes must be positive';
+  if (audio.alignedBytes % FRAME_BYTES !== 0) return 'alignedBytes is not frame aligned';
+  if (audio.sourceBytes !== audio.alignedBytes + audio.discardedBytes) {
+    return 'sourceBytes != alignedBytes + discardedBytes';
+  }
+  if (audio.discardedBytes >= FRAME_BYTES) return 'discardedBytes exceeds the frame remainder';
+
+  if (!GENERATION_PATTERN.test(audio.generation)) return 'generation is invalid';
+  if (!Array.isArray(audio.parts) || audio.parts.length === 0) return 'parts is empty';
+  if (!/^[0-9a-f]{64}$/.test(audio.sourceSha256)) return 'sourceSha256 is invalid';
+
+  let bytesSoFar = 0;
+
+  for (let index = 0; index < audio.parts.length; index += 1) {
+    const part = audio.parts[index];
+
+    if (!isSafeInteger(part.bytes) || part.bytes <= 0) return `part ${index} has invalid bytes`;
+    if (part.bytes > MAX_RIFF_DATA_BYTES) return `part ${index} exceeds the RIFF limit`;
+    if (typeof part.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(part.sha256)) {
+      return `part ${index} has an invalid sha256`;
+    }
+
+    const expectedFile = `segments/${audio.generation}/${partFileName(index)}`;
+    if (part.file !== expectedFile) return `part ${index} file does not match the generation/order`;
+
+    const expectedStartMs = Math.round(bytesSoFar / BYTES_PER_MS);
+    if (part.startMs !== expectedStartMs) return `part ${index} startMs is not continuous`;
+    if (part.durationMs !== Math.round(part.bytes / BYTES_PER_MS)) {
+      return `part ${index} durationMs does not match its bytes`;
+    }
+
+    bytesSoFar += part.bytes;
+  }
+
+  if (bytesSoFar !== audio.alignedBytes) {
+    return `parts cover ${bytesSoFar} bytes, expected ${audio.alignedBytes}`;
+  }
+
+  return null;
+}
+
+/**
  * Classifies a session without writing anything:
  * absent | valid | invalid | legacy | ambiguous.
  *
@@ -396,6 +458,11 @@ export async function classifySession(sessionDir: string): Promise<SessionClassi
     }
   }
 
+  const coverage = validateManifestCoverage(parsed);
+  if (coverage) {
+    return { status: 'invalid', reason: coverage };
+  }
+
   if (fs.existsSync(recordingWav)) {
     return { status: 'ambiguous', manifest: parsed, recordingWav };
   }
@@ -417,6 +484,8 @@ async function manifestPartsAreValid(
   segmentSeconds: number,
   sourceSha256: string,
 ): Promise<boolean> {
+  if (validateManifestCoverage(manifest) !== null) return false;
+
   const audio = manifest.audio;
   if (audio.sourceBytes !== sourceBytes) return false;
   if (audio.segmentSeconds !== segmentSeconds) return false;
