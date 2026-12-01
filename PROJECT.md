@@ -67,7 +67,7 @@ Evidência bruta em `D:\RPG\openrecapper-r7-evidence\`.
 
 | Item | Valor |
 |---|---|
-| `main` | `40d3f72` — 26 commits desde `b87654a`, publicado no `origin` |
+| `main` | 30 commits desde `b87654a`, publicado no `origin` |
 | `stability/p0` | `baf9584` — só os 19 commits de estabilidade |
 | `feat/character-mode` | `ecc3f09` — diff isolado das features de personagem |
 | Produção | imagem `localhost/openrecapper:pair`, container `openrecapper` |
