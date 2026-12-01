@@ -16,8 +16,16 @@ import { Config } from '../config';
  *                            the value that reserves ownership so two players
  *                            cannot speak as the same character at once
  *
- * The store is keyed by (guildId, userId) only — deliberately not by channel,
- * because the preference follows the player across voice channels.
+ * The store is keyed by (guildId, campaign, userId) — deliberately not by
+ * channel, because the preference follows the player across voice channels,
+ * while still letting the same player play a different character per campaign
+ * (e.g. "Rosas" vs "CADS").
+ *
+ * Migration: entries written before campaigns existed have no `campaign`
+ * field; they are read as `campaign: ''`, and any campaign lookup that finds
+ * no entry of its own falls back to that legacy entry. Writes always carry a
+ * campaign and only replace the matching (guildId, campaign, userId) entry, so
+ * a write in a real campaign never erases the legacy one.
  *
  * A persisted name that no longer exists in CHARACTER_DEFINITIONS is kept on
  * disk and simply resolves to nothing at lookup time (`getCharacter` returns
@@ -26,6 +34,8 @@ import { Config } from '../config';
  */
 export interface PlayerCharacterAssignment {
   guildId: string;
+  /** Campaign the preference belongs to; '' for legacy (pre-campaign) entries. */
+  campaign: string;
   userId: string;
   characterName: string;
   updatedAt: string;
@@ -62,13 +72,20 @@ export function loadPlayerCharacters(): PlayerCharacterAssignment[] {
     const raw = fs.readFileSync(filePath, 'utf8');
     const parsed = JSON.parse(raw) as PlayerCharactersFile;
     assignments = Array.isArray(parsed.assignments)
-      ? parsed.assignments.filter(
-          (entry) =>
-            entry &&
-            typeof entry.guildId === 'string' &&
-            typeof entry.userId === 'string' &&
-            typeof entry.characterName === 'string',
-        )
+      ? parsed.assignments
+          .filter(
+            (entry) =>
+              entry &&
+              typeof entry.guildId === 'string' &&
+              typeof entry.userId === 'string' &&
+              typeof entry.characterName === 'string',
+          )
+          .map((entry) => ({
+            ...entry,
+            // Legacy entries have no campaign: they belong to the '' campaign.
+            campaign:
+              typeof entry.campaign === 'string' ? entry.campaign : '',
+          }))
       : [];
   } catch (err) {
     // A corrupt file must not take the bot down: fall back to "no persisted
@@ -92,15 +109,43 @@ export function resetPlayerCharacterCache(): void {
   assignments = null;
 }
 
-/** Return the persisted character name for a player, or null if unset. */
+/**
+ * Return the persisted character name for a player in a campaign, or null.
+ *
+ * Looks for the exact (guildId, campaign, userId) entry first and, when that
+ * is missing, falls back to the legacy `campaign: ''` entry written before
+ * campaigns existed. A campaign other than '' therefore inherits the player's
+ * old default until they pick a character in that campaign.
+ */
 export function getPersistedPlayerCharacter(
   guildId: string,
+  campaign: string,
   userId: string,
 ): string | null {
-  const found = getAll().find(
-    (entry) => entry.guildId === guildId && entry.userId === userId,
+  const campaignName = typeof campaign === 'string' ? campaign : '';
+  const list = getAll();
+
+  const exact = list.find(
+    (entry) =>
+      entry.guildId === guildId &&
+      (entry.campaign ?? '') === campaignName &&
+      entry.userId === userId,
   );
-  return found ? found.characterName : null;
+
+  if (exact) return exact.characterName;
+
+  if (campaignName !== '') {
+    const legacy = list.find(
+      (entry) =>
+        entry.guildId === guildId &&
+        (entry.campaign ?? '') === '' &&
+        entry.userId === userId,
+    );
+
+    if (legacy) return legacy.characterName;
+  }
+
+  return null;
 }
 
 function withStoreLock<T>(fn: () => T): T {
@@ -131,12 +176,17 @@ function persist(): void {
 }
 
 /**
- * Set (or clear, when `characterName` is null) a player's persisted
- * character. Idempotent: re-setting the same name only refreshes `updatedAt`
- * if nothing else changed.
+ * Set (or clear, when `characterName` is null) a player's persisted character
+ * for a campaign. Idempotent: re-setting the same name only refreshes
+ * `updatedAt` if nothing else changed.
+ *
+ * Only the (guildId, campaign, userId) entry is touched: a write in a real
+ * campaign never rewrites or removes the legacy `campaign: ''` entry, and
+ * vice versa.
  */
 export function setPersistedPlayerCharacter(
   guildId: string,
+  campaign: string,
   userId: string,
   characterName: string | null,
 ): void {
@@ -146,10 +196,15 @@ export function setPersistedPlayerCharacter(
     );
   }
 
+  const campaignName = typeof campaign === 'string' ? campaign : '';
+
   withStoreLock(() => {
     const list = getAll();
     const idx = list.findIndex(
-      (entry) => entry.guildId === guildId && entry.userId === userId,
+      (entry) =>
+        entry.guildId === guildId &&
+        (entry.campaign ?? '') === campaignName &&
+        entry.userId === userId,
     );
 
     if (characterName === null) {
@@ -177,6 +232,7 @@ export function setPersistedPlayerCharacter(
 
     list.push({
       guildId,
+      campaign: campaignName,
       userId,
       characterName: trimmed,
       updatedAt: new Date().toISOString(),

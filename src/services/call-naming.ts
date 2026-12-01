@@ -47,8 +47,26 @@ export function slugifyCallName(name: string): string {
   return name.trim().replace(/[^\w.-]+/g, '_').replace(/_+/g, '_').replace(/^_|_$/g, '');
 }
 
+/**
+ * Campaign for a call name: the caller-supplied name without the trailing
+ * auto-appended ISODATE.
+ *
+ * `/record` names the call with `adHocCallName(name)`, so every session of the
+ * same campaign shares this base name ("Rosas 2026-12-01" -> "Rosas"). It is
+ * the key used for per-campaign player-character preferences.
+ *
+ * Returns '' for anything that is not a non-empty string.
+ */
+export function campaignFromCallName(callName: string): string {
+  if (typeof callName !== 'string') return '';
+  return callName.trim().replace(/\s+\d{4}-\d{2}-\d{2}$/, '').trim();
+}
+
 /** Meeting folder for a call name; strips the trailing auto-appended ISODATE. */
 export function meetingFolderFromCallName(callName: string): string {
-  const meetingName = callName.trim().replace(/\s+\d{4}-\d{2}-\d{2}$/, '');
-  return slugifyCallName(meetingName || callName) || 'UNNAMED-MEETING';
+  const meetingName = campaignFromCallName(callName);
+  // A name that was only a date collapses to '': keep the historical fallback
+  // of slugifying the original name rather than producing an empty folder.
+  const fallback = typeof callName === 'string' ? callName.trim() : '';
+  return slugifyCallName(meetingName || fallback) || 'UNNAMED-MEETING';
 }

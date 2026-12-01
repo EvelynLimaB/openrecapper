@@ -126,6 +126,16 @@ export class CharacterModeService {
   private static modes = new Map<string, SessionMode>();
   private static playerCharacters = new Map<string, string>();
   /**
+   * Campaign driving the current recording, per (guild, voice channel).
+   *
+   * The campaign is derived from the call name by the worker at session start
+   * (`campaignFromCallName`). Player-character preferences are persisted per
+   * campaign, so the same player can use a different character in each one.
+   * Absent here means "unknown": lookups then fall back to the legacy ''
+   * campaign, which is exactly the pre-campaign behaviour.
+   */
+  private static sessionCampaigns = new Map<string, string>();
+  /**
    * Per (guild, voice channel, user) label history for the current recording
    * session. Kept separate from `modes` so the current-mode snapshot that drives
    * the live panels keeps working unchanged.
@@ -315,6 +325,53 @@ export class CharacterModeService {
     voiceChannelId: string,
   ): string {
     return `${guildId}:${voiceChannelId}:`;
+  }
+
+  /** Session-scoped (guild, channel) key used for the campaign map. */
+  private static campaignKey(
+    guildId: string,
+    voiceChannelId: string,
+  ): string {
+    return `${guildId}:${voiceChannelId}`;
+  }
+
+  /**
+   * Record the campaign of the recording in progress for a voice channel.
+   *
+   * Called by the worker once the call name is known. An empty campaign is
+   * stored as '' (the legacy bucket) rather than ignored, so a nameless call
+   * keeps the historical single-bucket behaviour.
+   */
+  static setSessionCampaign(
+    guildId: string,
+    voiceChannelId: string,
+    campaign: string,
+  ): void {
+    const trimmed = typeof campaign === 'string' ? campaign.trim() : '';
+    this.sessionCampaigns.set(
+      this.campaignKey(guildId, voiceChannelId),
+      trimmed,
+    );
+  }
+
+  /** Campaign of the recording in progress, or null when unknown. */
+  static getSessionCampaign(
+    guildId: string,
+    voiceChannelId: string,
+  ): string | null {
+    return (
+      this.sessionCampaigns.get(
+        this.campaignKey(guildId, voiceChannelId),
+      ) ?? null
+    );
+  }
+
+  /** Campaign used for persisted lookups; unknown sessions use the legacy ''. */
+  private static persistedCampaign(
+    guildId: string,
+    voiceChannelId: string,
+  ): string {
+    return this.getSessionCampaign(guildId, voiceChannelId) ?? '';
   }
 
   static getMode(
@@ -534,8 +591,9 @@ export class CharacterModeService {
   /**
    * Two layers of player→character assignment, with different semantics:
    *
-   *   - persisted (`player-character-store`): the player's default, remembered
-   *     across recordings and voice channels. No ownership semantics.
+   *   - persisted (`player-character-store`): the player's default for the
+   *     campaign of the recording in progress, remembered across recordings
+   *     and voice channels. No ownership semantics.
    *   - session (`this.playerCharacters`, keyed by guild:channel:user): an
    *     explicit pick for the recording in progress. This layer is what
    *     reserves a character, so `getPlayerCharacterUserId` (used to stop two
@@ -543,7 +601,8 @@ export class CharacterModeService {
    *     who is absent — or merely has a stored default — never blocks a
    *     character for someone else.
    *
-   * Lookup prefers the session pick and falls back to the stored default.
+   * Lookup prefers the session pick and falls back to the stored default of
+   * the session's campaign.
    */
   static getPlayerCharacter(
     guildId: string,
@@ -553,7 +612,12 @@ export class CharacterModeService {
     const assignedName =
       this.playerCharacters.get(
         this.sessionKey(guildId, voiceChannelId, userId),
-      ) ?? getPersistedPlayerCharacter(guildId, userId);
+      ) ??
+      getPersistedPlayerCharacter(
+        guildId,
+        this.persistedCampaign(guildId, voiceChannelId),
+        userId,
+      );
 
     if (!assignedName) {
       return null;
@@ -609,9 +673,10 @@ export class CharacterModeService {
 
   /**
    * Assign (or clear, with `null`) a player's character for the running
-   * session AND as their persisted default. The session value wins while the
-   * recording lives; the persisted value is what the player gets back on the
-   * next recording if they do not pick again.
+   * session AND as their persisted default for the session's campaign. The
+   * session value wins while the recording lives; the persisted value is what
+   * the player gets back on the next recording of that campaign if they do not
+   * pick again.
    */
   static assignPlayerCharacter(
     guildId: string,
@@ -624,10 +689,14 @@ export class CharacterModeService {
       voiceChannelId,
       userId,
     );
+    const campaign = this.persistedCampaign(
+      guildId,
+      voiceChannelId,
+    );
 
     const clearBoth = (): PlayerCharacterAssignmentResult => {
       this.playerCharacters.delete(key);
-      setPersistedPlayerCharacter(guildId, userId, null);
+      setPersistedPlayerCharacter(guildId, campaign, userId, null);
 
       return {
         ok: true,
@@ -678,7 +747,12 @@ export class CharacterModeService {
     }
 
     this.playerCharacters.set(key, character.name);
-    setPersistedPlayerCharacter(guildId, userId, character.name);
+    setPersistedPlayerCharacter(
+      guildId,
+      campaign,
+      userId,
+      character.name,
+    );
 
     return {
       ok: true,
@@ -714,6 +788,12 @@ export class CharacterModeService {
         this.timelines.delete(key);
       }
     }
+
+    // The campaign belongs to this recording too: the next /record derives it
+    // again, and a session without one must not inherit a stale campaign.
+    this.sessionCampaigns.delete(
+      this.campaignKey(guildId, voiceChannelId),
+    );
   }
 
   static buildPresentationMap(
@@ -937,7 +1017,7 @@ export class CharacterModeService {
     return [
       'Controles da transcrição ao vivo',
       `Modo atual da DM <@${dmUserId}>: **${active}**`,
-      'Jogadores podem usar **Escolher meu personagem** para definir seu personagem nesta sessão.',
+      'Jogadores podem usar **Escolher meu personagem** para definir seu personagem nesta campanha.',
       'A mudança vale para as próximas falas reconhecidas.',
     ].join('\n');
   }

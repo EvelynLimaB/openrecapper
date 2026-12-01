@@ -10,7 +10,7 @@ import { Config } from '../config';
 import { TextChannel, MessageCreateOptions } from 'discord.js';
 import path from 'path';
 import fs from 'fs';
-import { meetingFolderFromCallName } from './call-naming';
+import { campaignFromCallName, meetingFolderFromCallName } from './call-naming';
 import { WavPart } from './wav-segments';
 import { assembleAudio } from './audio-assembly';
 import { runPostProcess } from './session-postprocess';
@@ -328,6 +328,15 @@ export class WorkerManager {
         lease,
       };
       this.sessions.set(options.channelId, session);
+
+      // The call name carries the campaign ("Rosas 2026-12-01" -> "Rosas").
+      // Player-character preferences are persisted per campaign, so this must
+      // be set before the panel is published and before any pick is read.
+      CharacterModeService.setSessionCampaign(
+        options.guildId,
+        options.channelId,
+        campaignFromCallName(callName),
+      );
 
       // Seed the DM's label timeline with the mode active at session start.
       // Without this the pre-switch utterances have no timeline entry and the
