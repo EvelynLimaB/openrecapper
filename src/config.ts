@@ -100,6 +100,10 @@ export const Config = {
   // Optional override for where per-guild DM/Narrator settings are persisted.
   // Defaults to ./data/dm-settings.json (managed via /dm).
   DM_SETTINGS_FILE: process.env.DM_SETTINGS_FILE || '',
+  // Optional override for where each player's default character is persisted.
+  // Defaults to ./data/player-characters.json. This is a preference (picked
+  // from the live panel); the per-session pick still wins while recording.
+  PLAYER_CHARACTERS_FILE: process.env.PLAYER_CHARACTERS_FILE || '',
   // GitHub issue filing via the /openrecapper-issue command (optional). The
   // command self-disables when token/owner/repo are unset. Use a fine-grained
   // PAT scoped to "Issues: Read & Write" on the single target repo.

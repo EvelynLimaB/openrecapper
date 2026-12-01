@@ -1,3 +1,22 @@
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+
+// Isolated persistence file: the panel tests must never write ./data.
+const playerCharactersFile = path.join(
+  os.tmpdir(),
+  `ocr-player-characters-test-${process.pid}.json`,
+);
+process.env.PLAYER_CHARACTERS_FILE = playerCharactersFile;
+
+process.on('exit', () => {
+  try {
+    fs.rmSync(playerCharactersFile, { force: true });
+  } catch {
+    // Best-effort temp cleanup.
+  }
+});
+
 process.env.CHARACTER_DM_USER_IDS = 'dm-test';
 process.env.CHARACTER_DEFINITIONS =
   'Kasane:E74C3C,Shiki:F1C40F,Conrad:000000,Guava:E67E22,Arsene:3498DB,Mello:795548,NPC:2ECC71';
@@ -299,17 +318,25 @@ const rows =
     'session123',
   );
 
-if (rows.length < 1 || rows.length > 5) {
-  throw new Error('Invalid component row count.');
+if (rows.length !== 1 || rows[0].components.length !== 1) {
+  throw new Error(
+    `Panel must have exactly one row with one button (got ${rows.length} rows).`,
+  );
 }
 
-for (const row of rows) {
-  if (
-    row.components.length < 1 ||
-    row.components.length > 5
-  ) {
-    throw new Error('Invalid button count.');
-  }
+const panelButton = rows[0].components[0].toJSON() as Record<
+  string,
+  unknown
+>;
+
+const panelCustomId =
+  (panelButton.custom_id as string | undefined) ??
+  (panelButton.customId as string | undefined);
+
+if (panelCustomId !== chooseId) {
+  throw new Error(
+    `Panel must expose only the choose-character button (got ${String(panelCustomId)}, want ${chooseId}).`,
+  );
 }
 
 const playerMenuRows =

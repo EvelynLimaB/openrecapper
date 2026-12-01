@@ -6,6 +6,10 @@ import {
 } from 'discord.js';
 import { Config } from '../config';
 import { getDmUserIdForGuild } from './dm-store';
+import {
+  getPersistedPlayerCharacter,
+  setPersistedPlayerCharacter,
+} from './player-character-store';
 
 export type SpeakerMode =
   | 'dm'
@@ -115,8 +119,6 @@ function defaultDynamicColor(name: string): string {
 }
 
 const BUTTON_PREFIX = 'ocr:character-mode:';
-const MAX_BUTTONS_PER_ROW = 5;
-const MAX_COMPONENT_ROWS = 5;
 const MAX_CUSTOM_ID_LENGTH = 100;
 const MAX_SELECT_OPTIONS = 25;
 
@@ -529,22 +531,43 @@ export class CharacterModeService {
     return snapshot;
   }
 
+  /**
+   * Two layers of player→character assignment, with different semantics:
+   *
+   *   - persisted (`player-character-store`): the player's default, remembered
+   *     across recordings and voice channels. No ownership semantics.
+   *   - session (`this.playerCharacters`, keyed by guild:channel:user): an
+   *     explicit pick for the recording in progress. This layer is what
+   *     reserves a character, so `getPlayerCharacterUserId` (used to stop two
+   *     players speaking as the same character) reads ONLY this map. A player
+   *     who is absent — or merely has a stored default — never blocks a
+   *     character for someone else.
+   *
+   * Lookup prefers the session pick and falls back to the stored default.
+   */
   static getPlayerCharacter(
     guildId: string,
     voiceChannelId: string,
     userId: string,
   ): CharacterDefinition | null {
-    const assignedName = this.playerCharacters.get(
-      this.sessionKey(guildId, voiceChannelId, userId),
-    );
+    const assignedName =
+      this.playerCharacters.get(
+        this.sessionKey(guildId, voiceChannelId, userId),
+      ) ?? getPersistedPlayerCharacter(guildId, userId);
 
     if (!assignedName) {
       return null;
     }
 
+    // A stored name that no longer exists in CHARACTER_DEFINITIONS resolves
+    // to null here; callers fall back to the Discord display name.
     return this.getCharacter(assignedName);
   }
 
+  /**
+   * Session-only ownership lookup. Deliberately ignores the persisted default:
+   * a player absent from this recording must not reserve a character.
+   */
   static getPlayerCharacterUserId(
     guildId: string,
     voiceChannelId: string,
@@ -584,6 +607,12 @@ export class CharacterModeService {
     });
   }
 
+  /**
+   * Assign (or clear, with `null`) a player's character for the running
+   * session AND as their persisted default. The session value wins while the
+   * recording lives; the persisted value is what the player gets back on the
+   * next recording if they do not pick again.
+   */
   static assignPlayerCharacter(
     guildId: string,
     voiceChannelId: string,
@@ -596,13 +625,18 @@ export class CharacterModeService {
       userId,
     );
 
-    if (characterName === null) {
+    const clearBoth = (): PlayerCharacterAssignmentResult => {
       this.playerCharacters.delete(key);
+      setPersistedPlayerCharacter(guildId, userId, null);
 
       return {
         ok: true,
         character: null,
       };
+    };
+
+    if (characterName === null) {
+      return clearBoth();
     }
 
     const trimmed = characterName.trim();
@@ -611,12 +645,7 @@ export class CharacterModeService {
       !trimmed ||
       trimmed.toLocaleLowerCase() === PLAYER_NONE_VALUE
     ) {
-      this.playerCharacters.delete(key);
-
-      return {
-        ok: true,
-        character: null,
-      };
+      return clearBoth();
     }
 
     const character = this.getCharacter(trimmed);
@@ -649,6 +678,7 @@ export class CharacterModeService {
     }
 
     this.playerCharacters.set(key, character.name);
+    setPersistedPlayerCharacter(guildId, userId, character.name);
 
     return {
       ok: true,
@@ -912,103 +942,35 @@ export class CharacterModeService {
     ].join('\n');
   }
 
+  /**
+   * The panel now exposes a single control to players: "Escolher meu
+   * personagem", which opens the per-player select menu.
+   *
+   * The DM switches character from the signed bridge app, so the old
+   * `DM / Narrador`, `NPC` and per-character buttons are no longer emitted.
+   * Their parsing helpers (`isModeButton`, `modeFromButton`,
+   * `voiceChannelIdFromButton`, `sessionTokenFromButton`) and the
+   * `LiveTranscriptionService` mode-button handler are intentionally kept: a
+   * panel posted before this change keeps working for the rest of its session.
+   */
   static buildPanelComponents(
     voiceChannelId: string,
     sessionToken: string,
   ): ActionRowBuilder<ButtonBuilder>[] {
-    const buttons: ButtonBuilder[] = [
-      new ButtonBuilder()
-        .setCustomId(
-          this.buildButtonCustomId(
-            voiceChannelId,
-            sessionToken,
-            'choose',
-          ),
-        )
-        .setLabel('Escolher meu personagem')
-        .setStyle(ButtonStyle.Secondary),
-
-      new ButtonBuilder()
-        .setCustomId(
-          this.buildButtonCustomId(
-            voiceChannelId,
-            sessionToken,
-            'dm',
-          ),
-        )
-        .setLabel('DM / Narrador')
-        .setStyle(ButtonStyle.Secondary),
+    return [
+      new ActionRowBuilder<ButtonBuilder>().addComponents(
+        new ButtonBuilder()
+          .setCustomId(
+            this.buildButtonCustomId(
+              voiceChannelId,
+              sessionToken,
+              'choose',
+            ),
+          )
+          .setLabel('Escolher meu personagem')
+          .setStyle(ButtonStyle.Secondary),
+      ),
     ];
-
-    const npc = this.getCharacter('NPC');
-
-    if (npc) {
-      buttons.push(
-        new ButtonBuilder()
-          .setCustomId(
-            this.buildButtonCustomId(
-              voiceChannelId,
-              sessionToken,
-              'npc',
-            ),
-          )
-          .setLabel(npc.name.slice(0, 80))
-          .setStyle(ButtonStyle.Success),
-      );
-    }
-
-    for (const character of this.getCharacters()) {
-      if (
-        character.name.trim().toLocaleLowerCase() ===
-        NPC_NAME
-      ) {
-        continue;
-      }
-
-      if (
-        buttons.length >=
-        MAX_BUTTONS_PER_ROW * MAX_COMPONENT_ROWS
-      ) {
-        break;
-      }
-
-      const encoded = encodeURIComponent(
-        character.name,
-      );
-
-      buttons.push(
-        new ButtonBuilder()
-          .setCustomId(
-            this.buildButtonCustomId(
-              voiceChannelId,
-              sessionToken,
-              `char:${encoded}`,
-            ),
-          )
-          .setLabel(character.name.slice(0, 80))
-          .setStyle(ButtonStyle.Primary),
-      );
-    }
-
-    const rows: ActionRowBuilder<ButtonBuilder>[] = [];
-
-    for (
-      let index = 0;
-      index < buttons.length;
-      index += MAX_BUTTONS_PER_ROW
-    ) {
-      rows.push(
-        new ActionRowBuilder<ButtonBuilder>()
-          .addComponents(
-            buttons.slice(
-              index,
-              index + MAX_BUTTONS_PER_ROW,
-            ),
-          ),
-      );
-    }
-
-    return rows.slice(0, MAX_COMPONENT_ROWS);
   }
 
   static buildPlayerSelectionComponents(

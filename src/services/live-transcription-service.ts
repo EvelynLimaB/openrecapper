@@ -1005,6 +1005,11 @@ export class LiveTranscriptionService {
       return;
     }
 
+    // Legacy mode buttons (`dm`, `npc`, `char:<name>`) are no longer emitted
+    // by `buildPanelComponents` — the GM switches character from the signed
+    // bridge app. They are still handled here on purpose: a panel posted
+    // before this deploy can be clicked until that session ends, and silently
+    // dropping the interaction would leave Discord's "interaction failed".
     if (
       !CharacterModeService.isDmUser(
         interaction.user.id,
