@@ -89,7 +89,8 @@ function Invoke-Case {
         [int]$ExpectedExit,
         [int]$SeedLogBytes = 0,
         [int]$HarnessTimeoutMs = 120000,
-        [string]$TaskkillMarker = ''
+        [string]$TaskkillMarker = '',
+        [string]$TaskkillMode = ''
     )
 
     $dir = New-CaseDir
@@ -107,6 +108,7 @@ function Invoke-Case {
     $env:OCR_FAKE_STATE = $statePath
     $env:OCR_FAKE_LOG = $callLog
     $env:OCR_TASKKILL_MARKER = $TaskkillMarker
+    $env:OCR_TASKKILL_MODE = $TaskkillMode
     if ($TaskkillMarker) {
         Set-Content -LiteralPath $TaskkillMarker -Value '' -Encoding ASCII
     }
@@ -192,6 +194,7 @@ function Invoke-Test {
         Remove-Item Env:\OCR_FAKE_STATE -ErrorAction SilentlyContinue
         Remove-Item Env:\OCR_FAKE_LOG -ErrorAction SilentlyContinue
         Remove-Item Env:\OCR_TASKKILL_MARKER -ErrorAction SilentlyContinue
+        Remove-Item Env:\OCR_TASKKILL_MODE -ErrorAction SilentlyContinue
     }
 }
 
@@ -487,7 +490,7 @@ Invoke-Test -Name 'bounds pipe draining when a child holds stderr' -Body {
 Invoke-Test -Name 'fails when taskkill cannot confirm termination in budget' -Body {
     $marker = Join-Path ([System.IO.Path]::GetTempPath()) ('ocr-taskkill-' + [guid]::NewGuid().ToString('n') + '.log')
 
-    $case = Invoke-Case -Name 'slow-taskkill' -ExpectedExit 5 -HarnessTimeoutMs 30000 -TaskkillMarker $marker -Params @{
+    $case = Invoke-Case -Name 'slow-taskkill' -ExpectedExit 5 -HarnessTimeoutMs 30000 -TaskkillMarker $marker -TaskkillMode 'hang' -Params @{
         ReadyTimeoutSeconds = 3
         ProbeTimeoutSeconds = 1
         TotalBudgetSeconds = 4
@@ -511,7 +514,58 @@ Invoke-Test -Name 'fails when taskkill cannot confirm termination in budget' -Bo
         foreach ($call in $case.Calls) { $pids += [int]$call.pid }
         if (Test-Path -LiteralPath $marker) {
             foreach ($line in (Get-Content -LiteralPath $marker)) {
-                if ($line.Trim() -match '^\d+$') { $pids += [int]$line.Trim() }
+                if (-not $line.Trim()) { continue }
+                try { $pids += [int](($line | ConvertFrom-Json).pid) } catch { }
+            }
+        }
+        Stop-LeftoverPids -Pids $pids
+        Remove-Item -LiteralPath $marker -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $case.Dir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# --- 12b. taskkill receives separate argv flags ---------------------------
+Invoke-Test -Name 'passes /PID, pid, /T and /F as separate arguments' -Body {
+    $marker = Join-Path ([System.IO.Path]::GetTempPath()) ('ocr-taskkill-argv-' + [guid]::NewGuid().ToString('n') + '.log')
+
+    $case = Invoke-Case -Name 'taskkill-argv' -ExpectedExit 5 -HarnessTimeoutMs 30000 -TaskkillMarker $marker -Params @{
+        ReadyTimeoutSeconds = 5
+        ProbeTimeoutSeconds = 1
+        TotalBudgetSeconds = 10
+        TaskkillExe = $nodeExe
+        TaskkillArgPrefix = @($fakeTaskkill)
+    } -State @{
+        infoOk = $true
+        containerExists = $true
+        containerRunning = $true
+        inspectDelayMs = 60000
+    }
+
+    try {
+        Assert-True (Test-Path -LiteralPath $marker) 'fake taskkill never ran'
+        $line = Get-Content -LiteralPath $marker | Where-Object { $_.Trim() } | Select-Object -First 1
+        $entry = $line | ConvertFrom-Json
+        $argv = @($entry.argv)
+
+        Assert-True ($argv -contains '/PID') 'missing /PID argument'
+        Assert-True ($argv -contains '/T') 'missing /T argument'
+        Assert-True ($argv -contains '/F') 'missing /F argument'
+
+        $pidIndex = [array]::IndexOf($argv, '/PID')
+        Assert-True ($pidIndex -ge 0 -and $pidIndex + 1 -lt $argv.Count) 'PID index missing'
+        Assert-True ($argv[$pidIndex + 1] -match '^\d+$') 'PID is not a separate numeric argument'
+
+        foreach ($argument in $argv) {
+            Assert-True ($argument -notmatch '^/PID\s+\d+\s+/T') "flags were merged: $argument"
+        }
+        Assert-True ($case.Elapsed -le 8) "argv test exceeded the budget: $($case.Elapsed)s"
+    } finally {
+        $pids = @()
+        foreach ($call in $case.Calls) { $pids += [int]$call.pid }
+        if (Test-Path -LiteralPath $marker) {
+            foreach ($line in (Get-Content -LiteralPath $marker)) {
+                if (-not $line.Trim()) { continue }
+                try { $pids += [int](($line | ConvertFrom-Json).pid) } catch { }
             }
         }
         Stop-LeftoverPids -Pids $pids

@@ -95,7 +95,9 @@ function Stop-ProcessTree {
     if (Test-Path -LiteralPath $TaskkillExe) {
         $psi = New-Object System.Diagnostics.ProcessStartInfo
         $psi.FileName = $TaskkillExe
-        $psi.Arguments = ((@($TaskkillArgPrefix) + @("/PID $ProcessId /T /F")) |
+        # Each flag must be its own argv element: "/PID 123 /T /F" as a single
+        # argument is not understood by taskkill.
+        $psi.Arguments = ((@($TaskkillArgPrefix) + @('/PID', "$ProcessId", '/T', '/F')) |
             ForEach-Object { ConvertTo-WindowsArgument $_ }) -join ' '
         $psi.UseShellExecute = $false
         $psi.CreateNoWindow = $true
