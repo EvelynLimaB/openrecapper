@@ -4,7 +4,7 @@ import { StorageService } from './storage-service';
 import { SummaryService } from './summary-service';
 import { RelayClient } from './relay-client';
 import { LiveTranscriptionService } from './live-transcription-service';
-import { CharacterModeService, SpeakerPresentation } from './character-mode-service';
+import { CharacterModeService, CharacterTimelineEntry, SpeakerPresentation } from './character-mode-service';
 import { RecorderPool, RecorderLease, NoRecorderAvailableError } from './recorder-pool';
 import { Config } from '../config';
 import { TextChannel, MessageCreateOptions } from 'discord.js';
@@ -37,6 +37,9 @@ export interface RecordingSession {
   liveTranscription: LiveTranscriptionService | null;
   // Snapshot taken before live transcription closes/clears session-only RPG state.
   finalSpeakerPresentations: Map<string, SpeakerPresentation> | null;
+  // Per-user speaking-label timeline, also snapshotted before close() clears it.
+  // Drives per-utterance labels in the final transcript and recovery metadata.
+  finalCharacterTimelines: Map<string, CharacterTimelineEntry[]> | null;
   startedAt: number;
   /** Wall-clock stop time; captured once, before any async teardown. */
   stoppedAt?: number;
@@ -317,6 +320,7 @@ export class WorkerManager {
         worker,
         liveTranscription,
         finalSpeakerPresentations: null,
+        finalCharacterTimelines: null,
         startedAt: sessionStartedAt,
         silenceCheckTimer: null,
         sessionDir,
@@ -380,6 +384,13 @@ export class WorkerManager {
         // Snapshot before close() clears the session-only RPG state.
         session.finalSpeakerPresentations =
           session.liveTranscription.getPresentationSnapshot();
+        // Label history for per-utterance attribution. Captured at the same
+        // point as the presentation snapshot, before clearSession() runs.
+        session.finalCharacterTimelines =
+          CharacterModeService.getTimelineSnapshot(
+            session.guildId,
+            session.channelId,
+          );
 
         try {
           await session.liveTranscription.close();
@@ -521,7 +532,16 @@ export class WorkerManager {
       );
     }
 
-    const rosterHeader = this.buildRosterHeader(presentationUsers);
+    // Roster lists every distinct label actually spoken, not one label per
+    // Discord user: the DM may have narrated, embodied an NPC and played
+    // Kasane all in the same recording.
+    const rosterHeader = this.buildRosterHeader(
+      this.buildRosterLabels(
+        speakerNames,
+        presentationUsers,
+        session.finalCharacterTimelines,
+      ),
+    );
 
     const transcriptionService = new TranscriptionService(Config.DEEPGRAM_API_KEY);
 
@@ -545,6 +565,7 @@ export class WorkerManager {
           userStartTimes,
           sessionStartedAt,
           presentationUsers,
+          session.finalCharacterTimelines,
           sessionDir,
         );
         if (!result.ok) return { ok: false as const, error: result.error };
@@ -607,6 +628,11 @@ export class WorkerManager {
         finalizedAt: new Date().toISOString(),
         speakers: Object.fromEntries(speakerNames),
         segmentCount: transcript.segmentCount,
+        // Recovery input for retranscribe-session: per-user label history so a
+        // later rerun can reproduce per-utterance attribution without the bot.
+        characterTimeline: this.serializeCharacterTimelines(
+          session.finalCharacterTimelines,
+        ),
         audioAvailable: audioParts.length > 0 || legacyRecording,
         audioWarning,
         audioParts: audioParts.map(({ file, startMs, durationMs, bytes, sha256 }) => ({
@@ -663,6 +689,11 @@ export class WorkerManager {
         speakers: Object.fromEntries(speakerNames),
         transcriptionFailed: true,
         transcriptionError,
+        // Recovery input for retranscribe-session: per-user label history so a
+        // later rerun can reproduce per-utterance attribution without the bot.
+        characterTimeline: this.serializeCharacterTimelines(
+          session.finalCharacterTimelines,
+        ),
         audioAvailable: audioParts.length > 0 || legacyRecording,
         audioWarning,
         audioParts: audioParts.map(({ file, startMs, durationMs, bytes, sha256 }) => ({
@@ -819,11 +850,83 @@ export class WorkerManager {
     return speakerNames;
   }
 
-  private buildRosterHeader(speakerNames: Map<string, string>): string {
-    const rosterLines = Array.from(speakerNames.values()).map((name) => `  - ${name}`);
+  private buildRosterHeader(labels: Iterable<string>): string {
+    const unique = Array.from(new Set(labels)).filter((label) => label.length > 0);
+    const rosterLines = unique.map((name) => `  - ${name}`);
     return rosterLines.length > 0
       ? `Participants:\n${rosterLines.join('\n')}\n\n---\n\n`
       : '';
+  }
+
+  /**
+   * Distinct labels to list in the transcript roster.
+   *
+   * A user with a label timeline contributes every label they actually used.
+   * A user without one keeps the final presentation label (or their Discord
+   * display name), which is the pre-timeline behaviour.
+   */
+  private buildRosterLabels(
+    speakerNames: Map<string, string>,
+    presentationUsers: Map<string, string>,
+    timelines: Map<string, CharacterTimelineEntry[]> | null,
+  ): string[] {
+    const userIds = new Set<string>([
+      ...speakerNames.keys(),
+      ...presentationUsers.keys(),
+    ]);
+
+    if (timelines) {
+      for (const userId of timelines.keys()) {
+        userIds.add(userId);
+      }
+    }
+
+    const labels: string[] = [];
+
+    for (const userId of userIds) {
+      const entries = timelines?.get(userId) ?? [];
+
+      if (entries.length > 0) {
+        for (const entry of entries) {
+          labels.push(entry.label);
+        }
+        continue;
+      }
+
+      labels.push(
+        presentationUsers.get(userId) ||
+        speakerNames.get(userId) ||
+        '',
+      );
+    }
+
+    return labels;
+  }
+
+  /**
+   * Plain-JSON copy of the label timeline for metadata.json recovery.
+   *
+   * `at` stays an absolute epoch-ms instant so `retranscribe-session.ts` can
+   * match it against `sessionStartedAt + segment.start * 1000`.
+   */
+  private serializeCharacterTimelines(
+    timelines: Map<string, CharacterTimelineEntry[]> | null,
+  ): Record<string, CharacterTimelineEntry[]> {
+    const serialized: Record<string, CharacterTimelineEntry[]> = {};
+
+    if (!timelines) {
+      return serialized;
+    }
+
+    for (const [userId, entries] of timelines) {
+      serialized[userId] = entries.map((entry) => ({
+        at: entry.at,
+        label: entry.label,
+        color: entry.color,
+      }));
+    }
+
+    return serialized;
   }
 
   private async transcribeWithRetry(
@@ -833,6 +936,7 @@ export class WorkerManager {
     userStartTimes: Map<string, number>,
     sessionStartedAt: number,
     speakerNames: Map<string, string>,
+    characterTimelines: Map<string, CharacterTimelineEntry[]> | null,
     sessionDir: string
   ): Promise<
     | { ok: true; value: Awaited<ReturnType<TranscriptionService['transcribeUserTracks']>> }
@@ -847,6 +951,7 @@ export class WorkerManager {
           speakerNames.get(userId) ||
           `User ${userId.slice(-4)}`,
         startedAt: userStartTimes.get(filePath) ?? sessionStartedAt,
+        characterTimeline: characterTimelines?.get(userId),
       };
     });
 

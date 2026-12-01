@@ -911,11 +911,13 @@ export class LiveTranscriptionService {
   }
 
   async postCharacterModePanel(): Promise<void> {
-    if (!CharacterModeService.isEnabled()) {
+    const guildId = this.transcriptChannel.guild.id;
+
+    if (!CharacterModeService.isEnabled(guildId)) {
       return;
     }
 
-    const dmUserIds = CharacterModeService.getDmUserIds();
+    const dmUserIds = CharacterModeService.getDmUserIds(guildId);
 
     if (dmUserIds.length === 0) {
       return;
@@ -926,7 +928,7 @@ export class LiveTranscriptionService {
     try {
       await this.transcriptChannel.send({
         content: CharacterModeService.buildPanelContent(
-          this.transcriptChannel.guild.id,
+          guildId,
           this.voiceChannelId,
           userId,
         ),
@@ -974,7 +976,12 @@ export class LiveTranscriptionService {
         interaction.customId,
       )
     ) {
-      if (CharacterModeService.isDmUser(interaction.user.id)) {
+      if (
+        CharacterModeService.isDmUser(
+          interaction.user.id,
+          interaction.guildId ?? this.textChannel.guild.id,
+        )
+      ) {
         await interaction.reply({
           content:
             'A DM deve usar os controles de modo da própria DM.',
@@ -998,7 +1005,12 @@ export class LiveTranscriptionService {
       return;
     }
 
-    if (!CharacterModeService.isDmUser(interaction.user.id)) {
+    if (
+      !CharacterModeService.isDmUser(
+        interaction.user.id,
+        interaction.guildId ?? this.textChannel.guild.id,
+      )
+    ) {
       await interaction.reply({
         content:
           'Apenas a DM configurada pode alterar o modo de fala.',
@@ -1101,7 +1113,12 @@ export class LiveTranscriptionService {
       return;
     }
 
-    if (CharacterModeService.isDmUser(interaction.user.id)) {
+    if (
+      CharacterModeService.isDmUser(
+        interaction.user.id,
+        interaction.guildId ?? this.textChannel.guild.id,
+      )
+    ) {
       await interaction.reply({
         content:
           'A DM deve usar os controles de modo da própria DM.',

@@ -8,6 +8,7 @@ import { grapevineCommand } from './commands/grapevine';
 import { scheduleCommand } from './commands/schedule';
 import { recordAccessCommand } from './commands/record-access';
 import { setSummaryChannelCommand } from './commands/set-summary-channel';
+import { dmCommand } from './commands/dm';
 import { openrecapperIssueCommand } from './commands/openrecapper-issue';
 
 validateConfig();
@@ -21,6 +22,7 @@ const commands = [
   scheduleCommand.data.toJSON(),
   recordAccessCommand.data.toJSON(),
   setSummaryChannelCommand.data.toJSON(),
+  dmCommand.data.toJSON(),
   openrecapperIssueCommand.data.toJSON(),
 ];
 

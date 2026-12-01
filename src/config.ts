@@ -97,6 +97,9 @@ export const Config = {
   // Defaults to ./data/record-permissions.json (managed via /record-access).
   RECORD_PERMISSIONS_FILE: process.env.RECORD_PERMISSIONS_FILE || '',
   SUMMARY_CHANNELS_FILE: process.env.SUMMARY_CHANNELS_FILE || '',
+  // Optional override for where per-guild DM/Narrator settings are persisted.
+  // Defaults to ./data/dm-settings.json (managed via /dm).
+  DM_SETTINGS_FILE: process.env.DM_SETTINGS_FILE || '',
   // GitHub issue filing via the /openrecapper-issue command (optional). The
   // command self-disables when token/owner/repo are unset. Use a fine-grained
   // PAT scoped to "Issues: Read & Write" on the single target repo.

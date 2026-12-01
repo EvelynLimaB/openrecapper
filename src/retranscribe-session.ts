@@ -14,6 +14,81 @@ interface RecoveryManifest {
   tracks: Record<string, RecoveryTrackMapping>;
 }
 
+interface SessionMetadata {
+  /**
+   * Written by WorkerManager.prepareDeliveryArtifacts into metadata.json.
+   * Per-user speaking-label history; `at` is absolute epoch ms.
+   */
+  characterTimeline?: Record<
+    string,
+    Array<{ at?: unknown; label?: unknown }>
+  >;
+}
+
+interface SessionTimelineEntry {
+  at: number;
+  label: string;
+}
+
+/**
+ * Load per-user label timelines from a session's metadata.json.
+ *
+ * The original session wrote these *before* it was closed, so recovery can
+ * reproduce per-utterance attribution even though the live character-mode
+ * state is gone. A missing or malformed file is not fatal: the caller falls
+ * back to the unchanged single-label-per-track behaviour.
+ */
+function readCharacterTimelines(
+  metadataPath: string,
+): Map<string, SessionTimelineEntry[]> {
+  const timelines = new Map<string, SessionTimelineEntry[]>();
+
+  if (!fs.existsSync(metadataPath)) {
+    return timelines;
+  }
+
+  try {
+    const raw = fs.readFileSync(metadataPath, 'utf8').replace(/^\uFEFF/, '');
+    const metadata = JSON.parse(raw) as SessionMetadata;
+    const byUser = metadata?.characterTimeline;
+
+    if (!byUser || typeof byUser !== 'object') {
+      return timelines;
+    }
+
+    for (const [userId, entries] of Object.entries(byUser)) {
+      if (!Array.isArray(entries)) {
+        continue;
+      }
+
+      const valid = entries
+        .filter((entry) => (
+          entry &&
+          typeof entry.at === 'number' &&
+          Number.isFinite(entry.at) &&
+          typeof entry.label === 'string' &&
+          entry.label.trim().length > 0
+        ))
+        .map((entry) => ({
+          at: entry.at as number,
+          label: (entry.label as string).trim(),
+        }))
+        .sort((a, b) => a.at - b.at);
+
+      if (valid.length > 0) {
+        timelines.set(userId, valid);
+      }
+    }
+  } catch (err) {
+    console.warn(
+      `[Recovery] Ignoring unreadable character timeline in ${metadataPath}:`,
+      err,
+    );
+  }
+
+  return timelines;
+}
+
 function writeFileAtomically(filePath: string, content: string): void {
   const temporaryPath = `${filePath}.${process.pid}.tmp`;
   try {
@@ -71,6 +146,10 @@ async function main(): Promise<void> {
     throw new Error(`No per-user .pcm files found in ${sessionDir}`);
   }
 
+  const characterTimelines = readCharacterTimelines(
+    path.join(sessionDir, 'metadata.json'),
+  );
+
   const tracks: UserTrackInput[] = pcmFiles.map((filePath) => {
     const userId = path.basename(filePath, '.pcm');
     const mapping = manifest.tracks[userId];
@@ -93,6 +172,9 @@ async function main(): Promise<void> {
       userId,
       speakerName: mapping.speakerName.trim(),
       startedAt: sessionStartedAt + mapping.offsetSeconds * 1000,
+      // Absent metadata.json means "no timeline": transcription then keeps the
+      // historical one-label-per-track output.
+      characterTimeline: characterTimelines.get(userId),
     };
   });
 
@@ -128,6 +210,7 @@ async function main(): Promise<void> {
       offsetSeconds: (track.startedAt - sessionStartedAt) / 1000,
       file: path.basename(track.filePath),
       sizeBytes: fs.statSync(track.filePath).size,
+      characterTimeline: track.characterTimeline ?? [],
     })),
   }, null, 2) + '\n');
 

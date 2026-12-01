@@ -45,12 +45,75 @@ const PCM_BYTES_PER_SAMPLE = 2;
 const PCM_FRAME_BYTES = PCM_CHANNELS * PCM_BYTES_PER_SAMPLE;
 const PCM_BYTES_PER_SECOND = PCM_SAMPLE_RATE * PCM_FRAME_BYTES;
 
+export interface CharacterTimelineInput {
+  /** Absolute wall-clock instant (ms) when this label became active. */
+  at: number;
+  label: string;
+}
+
 export interface UserTrackInput {
   filePath: string;
   userId: string;
   speakerName: string;
   /** Absolute wall-clock timestamp (ms) when this user's PCM starts. */
   startedAt: number;
+  /**
+   * Per-session speaking-label history captured by CharacterModeService.
+   * When present, each segment is labelled with the last entry whose `at`
+   * precedes that segment's absolute start time.
+   */
+  characterTimeline?: CharacterTimelineInput[];
+}
+
+/**
+ * Resolve the speaker label for an utterance that starts at `absoluteMs`.
+ *
+ * The timeline does not have to be sorted. The last entry whose `at` is not
+ * after the utterance wins, so a switch exactly at the utterance start applies
+ * the new label. Without any applicable entry the track's Discord display name
+ * is used (the historical behaviour), matching `track.speakerName`.
+ */
+export function resolveCharacterLabel(
+  timeline: CharacterTimelineInput[] | undefined,
+  fallbackLabel: string,
+  absoluteMs: number,
+): string {
+  if (!timeline || timeline.length === 0) {
+    return fallbackLabel;
+  }
+
+  let label = fallbackLabel;
+  let appliedAt = Number.NEGATIVE_INFINITY;
+
+  for (const entry of timeline) {
+    if (
+      entry.at <= absoluteMs &&
+      entry.at >= appliedAt &&
+      entry.label
+    ) {
+      appliedAt = entry.at;
+      label = entry.label;
+    }
+  }
+
+  return label;
+}
+
+/**
+ * Same resolution as the transcription pipeline uses: `segmentStartSeconds` is
+ * the segment start already shifted by the track offset (as produced by
+ * `extractSegments`), so the absolute instant is derived from the session start.
+ */
+export function resolveSegmentSpeaker(
+  track: UserTrackInput,
+  sessionStartedAt: number,
+  segmentStartSeconds: number,
+): string {
+  return resolveCharacterLabel(
+    track.characterTimeline,
+    track.speakerName,
+    sessionStartedAt + segmentStartSeconds * 1000,
+  );
 }
 
 export class TranscriptionService {
@@ -152,6 +215,7 @@ export class TranscriptionService {
         offsetSeconds,
         params,
         progressDir,
+        sessionStartedAt,
       );
       segments.push(...trackSegments);
     }
@@ -191,6 +255,7 @@ export class TranscriptionService {
     trackOffsetSeconds: number,
     params: URLSearchParams,
     progressDir: string,
+    sessionStartedAt: number,
   ): Promise<Segment[]> {
     const stats = fs.statSync(track.filePath);
     const totalBytes = Math.floor(stats.size / PCM_FRAME_BYTES) * PCM_FRAME_BYTES;
@@ -226,7 +291,18 @@ export class TranscriptionService {
       `[Transcription] Completed ${track.speakerName}: ${trackSegments.length} segment(s) from ` +
       `${Math.ceil(totalBytes / coreBlockBytes)} core block(s)`,
     );
-    return trackSegments;
+
+    // Labels are resolved after checkpoint reuse so cached raw segments stay
+    // label-agnostic: a rerun with a different timeline relabels correctly
+    // without invalidating the transcription checkpoints.
+    return trackSegments.map((segment) => ({
+      ...segment,
+      speaker: resolveSegmentSpeaker(
+        track,
+        sessionStartedAt,
+        segment.start,
+      ),
+    }));
   }
 
   private async transcribeRangeWithRecovery(
