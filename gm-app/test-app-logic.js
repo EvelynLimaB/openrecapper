@@ -135,6 +135,22 @@ test('6b. código inválido não lança', () => {
 
 console.log('\naccelerators');
 
+// 7b. Manual entry: the field accepts aliases/case and rejects a bare key.
+test('7b. parser do campo manual (Ctrl+Alt+1)', () => {
+  const Acc = require('./accelerator.js');
+  assert.deepStrictEqual(Acc.parseAccelerator('Ctrl+Alt+1'), {
+    ok: true,
+    accelerator: 'Control+Alt+1',
+  });
+  assert.deepStrictEqual(Acc.parseAccelerator('control+alt+1'), {
+    ok: true,
+    accelerator: 'Control+Alt+1',
+  });
+  assert.strictEqual(Acc.parseAccelerator('1').ok, false);
+  assert.strictEqual(Acc.parseAccelerator('').ok, false);
+  assert.strictEqual(Acc.parseAccelerator('   ').ok, false);
+});
+
 // 7. Accelerator validation: modifiers + key, no duplicates.
 test('7. valida atalho (aceita, vazio, sem modificador, duplicata)', () => {
   const ok = normalizeAccelerator('Control+Alt+1');

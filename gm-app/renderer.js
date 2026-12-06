@@ -286,6 +286,15 @@ function queueHotkey(task) {
   return hotkeyQueue;
 }
 
+/** Diagnostics go to `<userData>/app.log` via the main process. */
+function log(message) {
+  try {
+    if (api && typeof api.logEvent === 'function') api.logEvent(String(message));
+  } catch {
+    // Logging must never interrupt a capture.
+  }
+}
+
 async function beginCapture(control) {
   if (capture) capture.cancel();
 
@@ -306,10 +315,24 @@ async function beginCapture(control) {
     queueHotkey(() => api.resumeHotkeys()).catch(() => {});
   }
 
+  /** Arm (or re-arm) the inactivity timeout, e.g. while typing manually. */
+  function armTimer() {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      if (!machine.isActive()) return;
+      cancelCapture();
+      control.status.textContent = 'Captura expirada — tente de novo.';
+      control.status.classList.add('error');
+    }, CAPTURE_TIMEOUT_MS);
+  }
+
   function teardown() {
     window.removeEventListener('keydown', onKey, true);
     window.removeEventListener('mousedown', onOutside, true);
     window.removeEventListener('blur', onBlur);
+    control.manualInput.removeEventListener('input', onManualInput);
+    control.manualInput.removeEventListener('keydown', onManualKey);
+    control.manualApply.removeEventListener('click', onManualApply);
     if (timer) {
       clearTimeout(timer);
       timer = null;
@@ -320,6 +343,7 @@ async function beginCapture(control) {
   function cancelCapture() {
     if (!machine.isActive()) return;
     machine.cancel();
+    log(`capture cancel: ${control.id}`);
     teardown();
     releaseHotkeys();
     control.paint();
@@ -329,6 +353,7 @@ async function beginCapture(control) {
   function commitCapture(value) {
     const event = machine.finish(value);
     if (event.action !== 'commit') return;
+    log(`capture commit: ${control.id} = ${event.accelerator || 'desativado'}`);
     teardown();
     releaseHotkeys();
     control.value = event.accelerator;
@@ -357,11 +382,56 @@ async function beginCapture(control) {
     return true;
   }
 
+  /**
+   * Commit a value typed in the manual field. Same path as the key capture:
+   * duplicate check, autoSwap, conflict marker and draft update all happen in
+   * `commitCapture`. An invalid value keeps the field and shows the parser
+   * message in the status line.
+   */
+  function applyManual() {
+    if (!machine.isActive()) return;
+    const parsed = Accelerator.parseAccelerator(control.manualInput.value);
+    if (!parsed.ok) {
+      control.status.textContent = parsed.message;
+      control.status.classList.add('error');
+      control.manualInput.focus();
+      return;
+    }
+    if (parsed.accelerator !== '') {
+      autoSwap(findDuplicate(control.id, parsed.accelerator));
+    }
+    commitCapture(parsed.accelerator);
+  }
+
   function onKey(event) {
     if (!machine.isActive()) return;
+
+    // The manual field belongs to the user while it has focus: plain typing
+    // and editing keys must not be swallowed (or committed as a shortcut).
+    // A real combination (Ctrl/Alt/Meta) still goes through the capture path.
+    if (control.manual.contains(event.target)) {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        cancelCapture();
+        return;
+      }
+      if (!event.ctrlKey && !event.altKey && !event.metaKey) return;
+    }
+
     // While capturing the window owns every key: nothing leaks to the app.
     event.preventDefault();
     event.stopPropagation();
+
+    log(
+      `capture key ${JSON.stringify({
+        key: event.key,
+        code: event.code,
+        ctrlKey: Boolean(event.ctrlKey),
+        altKey: Boolean(event.altKey),
+        shiftKey: Boolean(event.shiftKey),
+        metaKey: Boolean(event.metaKey),
+      })}`
+    );
 
     if (event.key === 'Tab') {
       cancelCapture();
@@ -394,15 +464,38 @@ async function beginCapture(control) {
     cancelCapture();
   }
 
-  capture = { control, machine, cancel: cancelCapture };
+  function onManualInput() {
+    if (machine.isActive()) armTimer();
+  }
+
+  function onManualKey(event) {
+    if (event.key !== 'Enter') return;
+    event.preventDefault();
+    applyManual();
+  }
+
+  function onManualApply() {
+    applyManual();
+  }
+
+  capture = { control, machine, cancel: cancelCapture, applyManual };
 
   control.root.classList.add('capturing');
   control.root.classList.remove('conflict');
   control.kbd.classList.remove('empty');
-  control.kbd.textContent = 'Pressione a combinação…';
+  control.kbd.textContent = 'Pressione a combinação — ou digite abaixo.';
   control.status.textContent = 'Capturando atalho… Esc cancela, Backspace desativa.';
   control.status.classList.remove('error');
   control.button.disabled = true;
+  control.manual.hidden = false;
+  control.manualInput.value = '';
+  log(`capture start: ${control.id} (${control.value || 'vazio'})`);
+
+  // Attach the manual-entry handlers before the suspend IPC: the field is
+  // already visible, and applying it queues suspend → resume in order.
+  control.manualInput.addEventListener('input', onManualInput);
+  control.manualInput.addEventListener('keydown', onManualKey);
+  control.manualApply.addEventListener('click', onManualApply);
 
   // Release the OS-level shortcuts before listening: an already registered
   // combo is consumed by `globalShortcut` and never reaches this window's
@@ -414,12 +507,7 @@ async function beginCapture(control) {
   }
   if (!machine.isActive()) return; // cancelled or replaced while suspending
 
-  timer = setTimeout(() => {
-    if (!machine.isActive()) return;
-    cancelCapture();
-    control.status.textContent = 'Captura expirada — tente de novo.';
-    control.status.classList.add('error');
-  }, CAPTURE_TIMEOUT_MS);
+  armTimer();
 
   window.addEventListener('keydown', onKey, true);
   window.addEventListener('mousedown', onOutside, true);
@@ -445,6 +533,30 @@ function createShortcutControl({ id, label, value, onCommit }) {
   status.setAttribute('role', 'status');
   status.setAttribute('aria-live', 'polite');
 
+  // Manual entry: some environments never deliver the combination to the
+  // window (another app owns it, two instances, a layout that remaps keys).
+  // This field lets the GM write the accelerator and take the exact same
+  // commit path as the key capture.
+  const manual = document.createElement('div');
+  manual.className = 'capture-manual';
+  manual.hidden = true;
+
+  const manualInput = document.createElement('input');
+  manualInput.type = 'text';
+  manualInput.className = 'capture-input';
+  manualInput.placeholder = 'Control+Alt+1';
+  manualInput.spellcheck = false;
+  manualInput.autocomplete = 'off';
+  manualInput.setAttribute('aria-label', `Digitar atalho ${label}`);
+
+  const manualApply = document.createElement('button');
+  manualApply.type = 'button';
+  manualApply.className = 'tiny';
+  manualApply.textContent = 'Aplicar';
+  manualApply.setAttribute('aria-label', `Aplicar atalho digitado ${label}`);
+
+  manual.append(manualInput, manualApply);
+
   const control = {
     id,
     label,
@@ -452,10 +564,14 @@ function createShortcutControl({ id, label, value, onCommit }) {
     kbd,
     button,
     status,
+    manual,
+    manualInput,
+    manualApply,
     value: '',
     onCommit: typeof onCommit === 'function' ? onCommit : null,
     paint() {
       if (capture && capture.control === control) return;
+      manual.hidden = true;
       root.classList.remove('capturing');
       kbd.textContent = control.value || '-';
       kbd.classList.toggle('empty', !control.value);
@@ -483,7 +599,7 @@ function createShortcutControl({ id, label, value, onCommit }) {
 
   control.setValue(value);
   controlById.set(id, control);
-  root.append(kbd, button, status);
+  root.append(kbd, button, status, manual);
   return control;
 }
 

@@ -661,6 +661,45 @@ let quitting = false;
 let shortcutsSuspended = false;
 
 // ---------------------------------------------------------------------------
+// Diagnostics log
+// ---------------------------------------------------------------------------
+
+const LOG_MAX_BYTES = 1024 * 1024;
+const LOG_MAX_MESSAGE = 500;
+
+/**
+ * Strip secrets, pair codes and webhook URLs from a log line. The log is a
+ * support artefact: it must never carry a credential to disk.
+ */
+function sanitizeLogMessage(message) {
+  let text = String(message);
+  text = text.replace(/ocrpair:[A-Za-z0-9_+/=-]+/gi, '<pair-code>');
+  text = text.replace(/https?:\/\/[^\s]+/gi, '<url>');
+  text = text.replace(/\b(secret|segredo|token|webhook)\b\s*[:=]\s*[^\s,;]+/gi, '$1=<redacted>');
+  return text.slice(0, LOG_MAX_MESSAGE);
+}
+
+/**
+ * Append one line to `<userData>/app.log`, rotated to `app.log.1` once it
+ * passes 1 MB. Best-effort: diagnostics must never break a shortcut or send.
+ */
+function logEvent(message) {
+  try {
+    if (!electron || !electron.app || typeof electron.app.getPath !== 'function') return;
+    const line = `${new Date().toISOString()} ${sanitizeLogMessage(message)}\n`;
+    const file = path.join(electron.app.getPath('userData'), 'app.log');
+    try {
+      if (fs.statSync(file).size > LOG_MAX_BYTES) fs.renameSync(file, `${file}.1`);
+    } catch {
+      // No log yet (or rotation failed): appending below is still safe.
+    }
+    fs.appendFileSync(file, line, 'utf8');
+  } catch {
+    // Never let logging take the app down.
+  }
+}
+
+// ---------------------------------------------------------------------------
 // HUD window state
 // ---------------------------------------------------------------------------
 
@@ -976,12 +1015,14 @@ async function deliver(command) {
   if (!webhookUrl || !secret) {
     setStatus('error', 'Não configurado: informe webhook e secret na janela');
     hudError('não configurado');
+    logEvent('send erro: não configurado');
     return { ok: false, message: 'não configurado' };
   }
   const { url, ok, message } = validateWebhookUrl(webhookUrl);
   if (!ok) {
     setStatus('error', message);
     hudError(message);
+    logEvent(`send erro: ${message}`);
     return { ok: false, message };
   }
 
@@ -991,6 +1032,7 @@ async function deliver(command) {
   } catch (err) {
     setStatus('error', err.message);
     hudError(err.message);
+    logEvent(`send erro: ${err.message}`);
     return { ok: false, message: err.message };
   }
 
@@ -1000,11 +1042,13 @@ async function deliver(command) {
     await postWebhook(url, JSON.stringify({ content: wire }), SEND_TIMEOUT_MS);
   } catch (err) {
     state.pending = command;
+    logEvent(`send erro: ${command.label} (${command.payload ? command.payload.cmd : '?'}) — ${err.message}`);
     setStatus('error', `Falha ao enviar “${command.label}”: ${err.message} — Ctrl+Alt+R reenvia`);
     hudError(err.message);
     return { ok: false, message: err.message };
   }
   state.pending = null;
+  logEvent(`send ok: ${command.label} (${command.payload ? command.payload.cmd : '?'})`);
   state.lastLabel = command.label;
   setStatus('ok', `Enviado: ${command.label}`);
   updateHud({ status: { kind: 'ok', text: 'enviado' } });
@@ -1214,9 +1258,13 @@ function registerShortcuts() {
     if (!accelerator) return;
     try {
       const ok = globalShortcut.register(accelerator, handler);
-      if (!ok) failures.push(`${label} (${accelerator})`);
+      if (!ok) {
+        failures.push(`${label} (${accelerator})`);
+        logEvent(`globalShortcut.register falhou: ${label} (${accelerator})`);
+      }
     } catch (err) {
       failures.push(`${label} (${accelerator} — ${err.message})`);
+      logEvent(`globalShortcut.register erro: ${label} (${accelerator} — ${err.message})`);
     }
   };
 
@@ -1265,6 +1313,7 @@ function suspendShortcuts() {
   if (!electron) return;
   shortcutsSuspended = true;
   electron.globalShortcut.unregisterAll();
+  logEvent('hotkeys: suspend (atalhos globais liberados)');
 }
 
 /**
@@ -1274,6 +1323,7 @@ function suspendShortcuts() {
 function resumeShortcuts() {
   if (!shortcutsSuspended) return;
   shortcutsSuspended = false;
+  logEvent('hotkeys: resume');
   // registerShortcuts() reads state.config, so a save made during the capture
   // (which skipped registration) is applied here with the new accelerators.
   registerShortcuts();
@@ -1380,6 +1430,7 @@ function handleSaveConfig(draft) {
 async function importSetup(rawCode) {
   const parsed = parsePairCode(rawCode);
   if (!parsed.ok) {
+    logEvent('pair import: erro');
     setStatus('error', parsed.message);
     return { ok: false, message: parsed.message };
   }
@@ -1398,6 +1449,7 @@ async function importSetup(rawCode) {
   try {
     await saveConfig(next);
   } catch (err) {
+    logEvent('pair import: erro');
     setStatus('error', `Não foi possível salvar: ${err.message}`);
     return { ok: false, message: err.message };
   }
@@ -1406,6 +1458,7 @@ async function importSetup(rawCode) {
   if (!shortcutsSuspended) registerShortcuts();
   refreshTray();
   // Never log the code or the secret.
+  logEvent('pair import: ok');
   console.log('imported setup code');
   if (warning) {
     setStatus('idle', `Setup importado. ${warning}`);
@@ -1476,6 +1529,13 @@ function registerIpc() {
   ipcMain.on('hud:close', () => {
     hideHud(true);
   });
+
+  // Renderer diagnostics (capture keystrokes, capture start/end). Validated
+  // and capped again here: the renderer is the untrusted side of the bridge.
+  ipcMain.on('log:event', (_event, message) => {
+    if (typeof message !== 'string' || !message) return;
+    logEvent(message.slice(0, LOG_MAX_MESSAGE));
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -1499,7 +1559,10 @@ function whenReady() {
     app.quit();
     return;
   }
-  app.on('second-instance', () => showWindow());
+  app.on('second-instance', () => {
+    logEvent('second-instance: segunda cópia bloqueada, focando a janela existente');
+    showWindow();
+  });
 
   app.whenReady().then(() => {
     loadConfig();

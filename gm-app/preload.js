@@ -45,6 +45,9 @@ contextBridge.exposeInMainWorld('gm', {
   suspendHotkeys: () => ipcRenderer.invoke('hotkeys:suspend'),
   resumeHotkeys: () => ipcRenderer.invoke('hotkeys:resume'),
 
+  /** Renderer-side diagnostics; main sanitises and caps it before writing. */
+  logEvent: (message) => ipcRenderer.send('log:event', message),
+
   hide: () => ipcRenderer.invoke('window:hide'),
 
   onState: (callback) => subscribe('state', callback),
