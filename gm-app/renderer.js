@@ -56,6 +56,7 @@ const els = {
   addSlot: document.getElementById('addSlot'),
   saveSlots: document.getElementById('saveSlots'),
   rosterHint: document.getElementById('rosterHint'),
+  secretPlainWarn: null,
   resend: null,
   npcOverlay: document.getElementById('npcOverlay'),
   npcCard: document.getElementById('npcCard'),
@@ -74,6 +75,9 @@ let draftHotkeys = null;
 let draftSlotAccelerators = null;
 /** Draft name + colour per slot number: roster edits land here until Salvar. */
 let draftSlots = null;
+
+/** Duplicated names in the current draft, refreshed on every roster render. */
+let duplicateNameList = [];
 
 /** Active capture session, if any. */
 let capture = null;
@@ -180,6 +184,30 @@ function draftSlotList() {
   });
 }
 
+/**
+ * Names (trimmed) reused by more than one draft slot, comparing without case so
+ * `Kasane ` clashes with `kasane`. Main refuses the save on the same rule.
+ */
+function duplicateSlotNames() {
+  const roster = draftSlotList();
+  const counts = new Map();
+  for (const entry of roster) {
+    const key = String(entry.name || '').trim().toLowerCase();
+    if (!key) continue;
+    counts.set(key, (counts.get(key) || 0) + 1);
+  }
+  const seen = new Set();
+  const names = [];
+  for (const entry of roster) {
+    const value = String(entry.name || '').trim();
+    const key = value.toLowerCase();
+    if (!key || (counts.get(key) || 0) < 2 || seen.has(key)) continue;
+    seen.add(key);
+    names.push(value);
+  }
+  return names;
+}
+
 /** Every shortcut in play, draft included. */
 function shortcutEntries() {
   const entries = [];
@@ -257,7 +285,7 @@ function refreshConflicts() {
   updateRosterHint();
 }
 
-/** “● = slot ativo”, plus a warning while the roster differs from config. */
+/** “● = slot ativo”, plus warnings for duplicates and unsaved changes. */
 function updateRosterHint() {
   if (!els.rosterHint || !state) return;
   const dirty = state.slots.some((slot) => {
@@ -269,8 +297,15 @@ function updateRosterHint() {
       accelerator !== (slot.accelerator || '')
     );
   });
-  els.rosterHint.textContent = dirty
-    ? '● = slot ativo · alterações não salvas — clique em “Salvar atalhos”'
+  const notes = [];
+  if (duplicateNameList.length > 0) {
+    notes.push(
+      `nomes duplicados (${duplicateNameList.join(', ')}) — renomeie antes de salvar`,
+    );
+  }
+  if (dirty) notes.push('alterações não salvas — clique em “Salvar atalhos”');
+  els.rosterHint.textContent = notes.length
+    ? `● = slot ativo · ${notes.join(' · ')}`
     : '● = slot ativo';
 }
 
@@ -664,6 +699,12 @@ function renderConfig() {
   els.secret.placeholder = state.hasSecret
     ? '•••••••• (salvo — deixe vazio para manter)'
     : 'não configurado';
+  if (els.secretPlainWarn) {
+    els.secretPlainWarn.hidden = !state.secretPlain;
+    els.secretPlainWarn.textContent = state.secretPlain
+      ? 'Aviso: safeStorage indisponível neste sistema — o secret fica em texto puro no config.json.'
+      : '';
+  }
   if (document.activeElement !== els.alwaysOnTop) {
     els.alwaysOnTop.checked = Boolean(state.alwaysOnTop);
   }
@@ -741,6 +782,14 @@ function buildSlotRow(slot) {
       name.blur();
     }
   });
+
+  // Mark a name reused elsewhere: still a draft, but Salvar will refuse it.
+  if (duplicateNameList.some((value) => value.toLowerCase() === meta.name.trim().toLowerCase())) {
+    item.classList.add('dup-name');
+    item.style.outline = '2px solid var(--warn)';
+    item.style.outlineOffset = '-2px';
+    name.title = 'Nome duplicado no roster — renomeie antes de salvar';
+  }
 
   // Reorder by character: name + colour move, the slot number stays.
   const ordered = state.slots.map((s) => s.slot).sort((a, b) => a - b);
@@ -832,6 +881,7 @@ function renderRoster(force) {
   if (!force && signature === rosterSignature) return;
   rosterSignature = signature;
 
+  duplicateNameList = duplicateSlotNames();
   slotControls.clear();
   els.roster.textContent = '';
   if (!state.slots || state.slots.length === 0) {
@@ -941,6 +991,14 @@ async function saveSlotShortcuts() {
   const invalid = validateDrafts();
   if (invalid) {
     reportInvalid(invalid);
+    return;
+  }
+  // Same rule as main: two characters cannot share a name (case/space apart).
+  const duplicates = duplicateSlotNames();
+  if (duplicates.length > 0) {
+    reportInvalid(
+      `Nomes duplicados: ${duplicates.join(', ')} — renomeie os slots antes de salvar`,
+    );
     return;
   }
   // Names, colours, order and accelerators are all saved together.
@@ -1104,8 +1162,24 @@ function buildResendButton() {
   els.resend = button;
 }
 
+/** Inline warning under the secret field when the disk keeps it in plain text. */
+function buildSecretWarning() {
+  const note = document.createElement('p');
+  note.className = 'hint';
+  note.hidden = true;
+  note.setAttribute('role', 'status');
+  note.style.margin = '6px 0 0';
+  note.style.fontSize = '11px';
+  note.style.lineHeight = '1.35';
+  note.style.color = 'var(--warn)';
+  const anchor = els.secret.closest('label') || els.secret;
+  anchor.insertAdjacentElement('afterend', note);
+  els.secretPlainWarn = note;
+}
+
 function wire() {
   buildResendButton();
+  buildSecretWarning();
   // Best-effort: a renderer going away mid-capture must not leave the global
   // shortcuts unregistered (main also has a 30 s watchdog for this).
   window.addEventListener('beforeunload', () => {

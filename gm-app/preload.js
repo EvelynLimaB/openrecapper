@@ -32,7 +32,7 @@ contextBridge.exposeInMainWorld('gm', {
 
   activateSlot: (slotNumber) => ipcRenderer.invoke('slot:activate', slotNumber),
 
-  /** `add` + `as` with an auto colour; same `at` for both. */
+  /** One atomic `create` (bot registers + applies) with an auto colour. */
   createNpc: (name) => ipcRenderer.invoke('npc:create', name),
 
   /** Resend the last command with the same `at`/`id`. */

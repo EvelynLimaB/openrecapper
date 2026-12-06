@@ -72,9 +72,24 @@ const HUD_DEFAULT = { enabled: true, position: 'bottom-right', hideAfterMs: 3000
 const HUD_POSITIONS = ['bottom-right', 'bottom-left', 'top-right', 'top-left'];
 const HUD_MARGIN = 24;
 const HUD_WIDTH = 420;
-const HUD_HEIGHT = 160;
+/**
+ * HUD height grows with the roster: 160 px for one row of slots, +18 px per
+ * extra slot, capped at 260. Nine slots must never be clipped.
+ */
+const HUD_HEIGHT_MIN = 160;
+const HUD_HEIGHT_MAX = 260;
+const HUD_ROW_HEIGHT = 18;
 const HUD_MIN_HIDE_MS = 1000;
 const HUD_MAX_HIDE_MS = 10000;
+
+/** Height for `slotCount` rows, clamped to 160..260. */
+function hudHeightForSlots(slotCount) {
+  const raw = Number(slotCount);
+  const count = Number.isFinite(raw) ? Math.floor(raw) : 1;
+  const clamped = Math.max(1, Math.min(MAX_SLOTS, count));
+  const height = HUD_HEIGHT_MIN + (clamped - 1) * HUD_ROW_HEIGHT;
+  return Math.min(HUD_HEIGHT_MAX, Math.max(HUD_HEIGHT_MIN, height));
+}
 
 /** Palette used for auto-coloured NPCs. */
 const PALETTE = [
@@ -153,6 +168,34 @@ function clampName(value) {
     .replace(/[\u0000-\u001f\u007f]/g, ' ')
     .trim()
     .slice(0, MAX_NAME_LENGTH);
+}
+
+/** Comparison key for slot names (trimmed, case-insensitive). */
+function nameKey(value) {
+  return String(value == null ? '' : value).trim().toLowerCase();
+}
+
+/**
+ * Names used by more than one slot, ignoring case and surrounding whitespace
+ * (`Kasane ` clashes with `kasane`). Returns one entry per duplicated name in
+ * roster order, using the trimmed spelling of its first occurrence.
+ */
+function findDuplicateNames(slots) {
+  const counts = new Map();
+  for (const slot of slots || []) {
+    const key = nameKey(slot && slot.name);
+    if (!key) continue;
+    counts.set(key, (counts.get(key) || 0) + 1);
+  }
+  const seen = new Set();
+  const duplicates = [];
+  for (const slot of slots || []) {
+    const key = nameKey(slot && slot.name);
+    if (!key || (counts.get(key) || 0) < 2 || seen.has(key)) continue;
+    seen.add(key);
+    duplicates.push(String(slot.name).trim());
+  }
+  return duplicates;
 }
 
 // ---------------------------------------------------------------------------
@@ -282,6 +325,9 @@ function normalizeConfig(raw) {
     webhookUrl: typeof source.webhookUrl === 'string' ? source.webhookUrl.trim() : '',
     // Trimmed: a secret that is only whitespace is not "configured".
     secret: typeof source.secret === 'string' ? source.secret.trim() : '',
+    // True when the config on disk holds the secret in plain text because
+    // safeStorage was unavailable; the UI warns about it.
+    secretPlain: source.secretPlain === true,
     dmUserId: typeof source.dmUserId === 'string' ? source.dmUserId.trim() : '',
     slots: slots.length > 0 ? slots : DEFAULT_CONFIG.slots.map((s) => ({ ...s })),
     activeSlot: Number.isInteger(activeSlot) ? activeSlot : 0,
@@ -730,6 +776,38 @@ function logEvent(message) {
 
 let hud = null;
 let hudHideTimer = null;
+/**
+ * Set when the display layout changed (or the roster height changed) while the
+ * HUD was visible: the move happens on the next showHud instead of under the
+ * GM's cursor.
+ */
+let hudNeedsReposition = false;
+
+/**
+ * Re-apply the HUD bounds. A hidden HUD is moved immediately; a visible one is
+ * only flagged so the next showHud repositions it.
+ */
+function repositionHud() {
+  if (!hud || hud.isDestroyed()) return;
+  if (hud.isVisible()) {
+    hudNeedsReposition = true;
+    return;
+  }
+  hud.setBounds(hudBounds());
+  hudNeedsReposition = false;
+}
+
+/** Follow monitor changes: resolution, scaling, unplugging, new displays. */
+function watchDisplays() {
+  try {
+    const { screen } = electron;
+    for (const name of ['display-metrics-changed', 'display-added', 'display-removed']) {
+      screen.on(name, () => repositionHud());
+    }
+  } catch {
+    // No screen module (non-GUI test load): nothing to watch.
+  }
+}
 
 /** What the HUD is currently showing. Mirrored to the window over `hud:state`. */
 const hudView = {
@@ -810,13 +888,14 @@ function hudBounds() {
   const { screen } = electron;
   const area = screen.getPrimaryDisplay().workArea;
   const position = state.config.hud.position;
+  const height = hudHeightForSlots(state.config.slots.length);
   const x = position.endsWith('left')
     ? area.x + HUD_MARGIN
     : area.x + area.width - HUD_WIDTH - HUD_MARGIN;
   const y = position.startsWith('top')
     ? area.y + HUD_MARGIN
-    : area.y + area.height - HUD_HEIGHT - HUD_MARGIN;
-  return { x: Math.round(x), y: Math.round(y), width: HUD_WIDTH, height: HUD_HEIGHT };
+    : area.y + area.height - height - HUD_MARGIN;
+  return { x: Math.round(x), y: Math.round(y), width: HUD_WIDTH, height };
 }
 
 function createHudWindow() {
@@ -883,6 +962,10 @@ function showHud(patch) {
   if (!state.config.hud.enabled) return;
   createHudWindow();
   updateHud(patch);
+  if (hudNeedsReposition) {
+    hud.setBounds(hudBounds());
+    hudNeedsReposition = false;
+  }
   if (hud.isVisible() === false) hud.showInactive();
   scheduleHudHide();
 }
@@ -911,7 +994,7 @@ function setHudEnabled(enabled) {
   if (!state.config.hud.enabled) {
     hideHud(true);
   } else if (hud && !hud.isDestroyed()) {
-    hud.setBounds(hudBounds());
+    repositionHud();
   }
   saveConfig(state.config).catch((err) =>
     setStatus('error', `Não foi possível salvar: ${err.message}`),
@@ -936,6 +1019,7 @@ function snapshot() {
     configured: isConfigured(config),
     webhookUrl: config.webhookUrl,
     hasSecret: Boolean(config.secret),
+    secretPlain: Boolean(config.secretPlain),
     dmUserId: config.dmUserId || '',
     slots: config.slots.map((s) => ({ ...s })),
     activeSlot: config.activeSlot,
@@ -964,6 +1048,81 @@ function configFile() {
   return path.join(runtime.app.getPath('userData'), 'config.json');
 }
 
+/** True when the platform can encrypt secrets at rest (Electron safeStorage). */
+function encryptionAvailable() {
+  try {
+    return Boolean(
+      electron && electron.safeStorage && electron.safeStorage.isEncryptionAvailable(),
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * How a secret is written to disk: 'encrypted' when safeStorage is available,
+ * 'plain' (flagged `secretPlain`) when it is not, 'empty' with no secret.
+ * Pure so the tests can pin the decision without Electron.
+ */
+function secretStorageMode(available, secret) {
+  if (!secret) return 'empty';
+  return available ? 'encrypted' : 'plain';
+}
+
+/**
+ * The config as it goes to disk. The plaintext `secret` never survives when
+ * encryption is available: it becomes `secretEnc` (base64 of the safeStorage
+ * blob). Without encryption the text stays under `secret` with
+ * `secretPlain: true` so the UI can warn.
+ *
+ * @param {object} config
+ * @param {{available?: boolean, encrypt?: (secret: string) => string | null}} [env]
+ */
+function prepareConfigForDisk(config, { available = false, encrypt } = {}) {
+  const out = { ...config };
+  delete out.secret;
+  delete out.secretEnc;
+  delete out.secretPlain;
+
+  const secret = typeof config.secret === 'string' ? config.secret : '';
+  const mode = secretStorageMode(Boolean(available), secret);
+  if (mode === 'empty') return out;
+
+  if (mode === 'encrypted' && typeof encrypt === 'function') {
+    const encoded = encrypt(secret);
+    if (typeof encoded === 'string' && encoded) {
+      out.secretEnc = encoded;
+      return out;
+    }
+    // Encryption failed at write time: fall back to the flagged plain form
+    // rather than dropping the secret the GM just typed.
+  }
+  out.secret = secret;
+  out.secretPlain = true;
+  return out;
+}
+
+/**
+ * The secret read back from a config file, decrypting `secretEnc` when the
+ * platform can. An unreadable blob yields '' (the app asks for it again).
+ *
+ * @param {object} raw parsed config.json
+ * @param {{available?: boolean, decrypt?: (encoded: string) => string}} [env]
+ */
+function readSecretFromDisk(raw, { available = false, decrypt } = {}) {
+  const source = raw && typeof raw === 'object' ? raw : {};
+  if (typeof source.secretEnc === 'string' && source.secretEnc) {
+    if (!available || typeof decrypt !== 'function') return '';
+    try {
+      const value = decrypt(source.secretEnc);
+      return typeof value === 'string' ? value : '';
+    } catch {
+      return '';
+    }
+  }
+  return typeof source.secret === 'string' ? source.secret : '';
+}
+
 function loadConfig() {
   const file = configFile();
   let text;
@@ -974,7 +1133,16 @@ function loadConfig() {
     return;
   }
   try {
-    state.config = normalizeConfig(JSON.parse(text));
+    const raw = JSON.parse(text);
+    const config = normalizeConfig(raw);
+    // decryptString never runs for a plaintext-only config.
+    config.secret = readSecretFromDisk(raw, {
+      available: encryptionAvailable(),
+      decrypt: (encoded) =>
+        electron.safeStorage.decryptString(Buffer.from(encoded, 'base64')),
+    }).trim();
+    config.secretPlain = raw && raw.secretPlain === true;
+    state.config = config;
   } catch {
     const backup = `${file}.bak`;
     try {
@@ -991,8 +1159,21 @@ function loadConfig() {
 async function saveConfig(config) {
   const file = configFile();
   const dir = path.dirname(file);
+  const payload = prepareConfigForDisk(config, {
+    available: encryptionAvailable(),
+    encrypt: (secret) => {
+      try {
+        return electron.safeStorage.encryptString(secret).toString('base64');
+      } catch {
+        return null;
+      }
+    },
+  });
+  // Keep the in-memory flag in step with the shape just written; the snapshot
+  // the UI receives after a save is what drives the "texto puro" warning.
+  config.secretPlain = payload.secretPlain === true;
   await fs.promises.mkdir(dir, { recursive: true });
-  const body = `${JSON.stringify(config, null, 2)}\n`;
+  const body = `${JSON.stringify(payload, null, 2)}\n`;
   const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
   const handle = await fs.promises.open(tmp, 'w');
   try {
@@ -1018,6 +1199,22 @@ function makePayload({ cmd, name, color, at }) {
   };
   if (color) payload.color = color;
   return payload;
+}
+
+/**
+ * The one command a new NPC needs: the bot's `create` registers the character
+ * and applies it with the same `at`, so no `add` + `as` pair is required.
+ * Pure: the tests pin the exact payload.
+ */
+function buildNpcCommand({ name, color, at, id }) {
+  return {
+    v: 1,
+    cmd: 'create',
+    name,
+    color,
+    at: typeof at === 'number' ? at : Date.now(),
+    id: id || crypto.randomUUID(),
+  };
 }
 
 /**
@@ -1101,6 +1298,10 @@ function sendSlot(slotNumber) {
     return Promise.resolve({ ok: false, message: 'slot vazio' });
   }
   state.config.activeSlot = slot.slot;
+  // Best-effort persistence: never delay or fail the send because of the disk.
+  saveConfig(state.config)
+    .then(() => refreshTray())
+    .catch((err) => logEvent(`activeSlot save erro: ${err.message}`));
   return sendAs(slot.name);
 }
 
@@ -1119,16 +1320,11 @@ async function createNpc(rawName) {
   if (!name) return { ok: false, message: 'Informe um nome para o NPC' };
   const at = Date.now();
   const color = pickColor(name, state.config.slots);
-  const added = await deliver({
-    payload: makePayload({ cmd: 'add', name, at, color }),
-    label: name,
-  });
-  if (!added.ok) return { ok: false, message: `add falhou: ${added.message}` };
-  const applied = await deliver({
-    payload: makePayload({ cmd: 'as', name, at }),
-    label: name,
-  });
-  if (!applied.ok) return { ok: false, message: `NPC criado, mas o modo falhou: ${applied.message}` };
+  // One atomic `create`: the bot registers the NPC and applies it with this
+  // same `at`, so a slow network can no longer leave an `add` without an `as`.
+  const payload = buildNpcCommand({ name, color, at });
+  const sent = await deliver({ payload, label: name });
+  if (!sent.ok) return { ok: false, message: `create falhou: ${sent.message}` };
   return { ok: true, message: `NPC “${name}” ativo` };
 }
 
@@ -1413,6 +1609,15 @@ function handleSaveConfig(draft) {
     }
     next.slots = slots;
   }
+  // Two characters with the same name make the HUD/labels ambiguous and would
+  // collide in the bot's roster: refuse the save with the clashing names.
+  const duplicateNames = findDuplicateNames(next.slots);
+  if (duplicateNames.length > 0) {
+    return {
+      ok: false,
+      message: `Nomes duplicados no roster: ${duplicateNames.join(', ')} — use nomes distintos`,
+    };
+  }
   if (input.hotkeys && typeof input.hotkeys === 'object' && !Array.isArray(input.hotkeys)) {
     const hotkeys = { ...next.hotkeys };
     for (const name of Object.keys(DEFAULT_HOTKEYS)) {
@@ -1455,7 +1660,7 @@ function handleSaveConfig(draft) {
   if (!next.hud.enabled) {
     hideHud(true);
   } else if (hud && !hud.isDestroyed()) {
-    hud.setBounds(hudBounds());
+    repositionHud();
   }
   // During a capture the shortcuts stay unregistered; resumeShortcuts()
   // re-registers them from this new config afterwards.
@@ -1520,77 +1725,157 @@ async function importSetup(rawCode) {
   return { ok: true, state: snapshot(), warning };
 }
 
+/**
+ * Only frames loaded from a file inside this app may drive IPC. A null
+ * `senderFrame` (destroyed or synthetic frame) is untrusted by definition.
+ */
+function isTrustedSender(event) {
+  const frame = event && event.senderFrame;
+  if (!frame) return false;
+  let url;
+  try {
+    url = new URL(String(frame.url || ''));
+  } catch {
+    return false;
+  }
+  if (url.protocol !== 'file:') return false;
+
+  let filePath = url.pathname;
+  try {
+    filePath = decodeURIComponent(filePath);
+  } catch {
+    // keep the raw pathname
+  }
+  // Windows file URLs carry the drive as "/D:/…".
+  if (/^\/[A-Za-z]:/.test(filePath)) filePath = filePath.slice(1);
+
+  const root = path.resolve(__dirname);
+  const resolved = path.resolve(filePath);
+  return resolved === root || resolved.startsWith(root + path.sep);
+}
+
+/** Log and answer a refused IPC call; never leak the sender URL to the UI. */
+function rejectSender(event) {
+  const where =
+    event && event.senderFrame ? String(event.senderFrame.url || '?') : 'remetente nulo';
+  logEvent(`ipc recusado: ${where}`);
+  return { ok: false, message: 'chamada recusada: remetente não confiável' };
+}
+
+/** Wrap an `ipcMain.handle` callback with the sender check. */
+function guardedHandle(handler) {
+  return (event, ...args) => {
+    if (!isTrustedSender(event)) return rejectSender(event);
+    return handler(event, ...args);
+  };
+}
+
+/** Wrap an `ipcMain.on` callback with the sender check (fire-and-forget). */
+function guardedOn(handler) {
+  return (event, ...args) => {
+    if (!isTrustedSender(event)) {
+      rejectSender(event);
+      return undefined;
+    }
+    return handler(event, ...args);
+  };
+}
+
 function registerIpc() {
   const { ipcMain } = electron;
 
-  ipcMain.handle('config:get', () => snapshot());
+  ipcMain.handle('config:get', guardedHandle(() => snapshot()));
 
-  ipcMain.handle('config:save', (_event, draft) => handleSaveConfig(draft));
+  ipcMain.handle('config:save', guardedHandle((_event, draft) => handleSaveConfig(draft)));
 
-  ipcMain.handle('pair:import', (_event, code) => importSetup(code));
+  ipcMain.handle('pair:import', guardedHandle((_event, code) => importSetup(code)));
 
-  ipcMain.handle('slot:activate', (_event, slotNumber) => {
-    const slot = state.config.slots.find((s) => s.slot === Number(slotNumber));
-    if (!slot) return { ok: false, message: 'slot inexistente' };
-    state.config.activeSlot = slot.slot;
-    saveConfig(state.config)
-      .then(() => {
-        refreshTray();
-        setStatus('ok', `Slot ativo: ${slot.name}`);
-      })
-      .catch((err) => setStatus('error', `Não foi possível salvar: ${err.message}`));
-    return { ok: true, state: snapshot() };
-  });
+  ipcMain.handle(
+    'slot:activate',
+    guardedHandle((_event, slotNumber) => {
+      const slot = state.config.slots.find((s) => s.slot === Number(slotNumber));
+      if (!slot) return { ok: false, message: 'slot inexistente' };
+      state.config.activeSlot = slot.slot;
+      saveConfig(state.config)
+        .then(() => {
+          refreshTray();
+          setStatus('ok', `Slot ativo: ${slot.name}`);
+        })
+        .catch((err) => setStatus('error', `Não foi possível salvar: ${err.message}`));
+      return { ok: true, state: snapshot() };
+    }),
+  );
 
-  ipcMain.handle('npc:create', (_event, name) => createNpc(name));
+  ipcMain.handle('npc:create', guardedHandle((_event, name) => createNpc(name)));
 
-  ipcMain.handle('command:resend', () => resendLast());
+  ipcMain.handle('command:resend', guardedHandle(() => resendLast()));
 
   // Shortcut capture: the renderer suspends the global accelerators while it
   // listens for a keydown, then resumes once the capture ends.
-  ipcMain.handle('hotkeys:suspend', () => {
-    suspendShortcuts();
-    return { ok: true };
-  });
+  ipcMain.handle(
+    'hotkeys:suspend',
+    guardedHandle(() => {
+      suspendShortcuts();
+      return { ok: true };
+    }),
+  );
 
-  ipcMain.handle('hotkeys:resume', () => {
-    resumeShortcuts();
-    return { ok: true };
-  });
+  ipcMain.handle(
+    'hotkeys:resume',
+    guardedHandle(() => {
+      resumeShortcuts();
+      return { ok: true };
+    }),
+  );
 
-  ipcMain.handle('window:hide', () => {
-    if (win && !win.isDestroyed()) win.hide();
-    return { ok: true };
-  });
+  ipcMain.handle(
+    'window:hide',
+    guardedHandle(() => {
+      if (win && !win.isDestroyed()) win.hide();
+      return { ok: true };
+    }),
+  );
 
   // HUD → main. These are one-way (`send`) because the HUD only reports
   // intent; results arrive through `hud:state`.
-  ipcMain.on('hud:npc-submit', (_event, name) => {
-    if (hudView.mode !== 'npc') return;
-    // Back to normal mode first so the auto-hide countdown can restart;
-    // createNpc() then drives the HUD with "enviando…"/"enviado".
-    updateHud({ mode: 'normal' });
-    createNpc(name);
-  });
+  ipcMain.on(
+    'hud:npc-submit',
+    guardedOn((_event, name) => {
+      if (hudView.mode !== 'npc') return;
+      // Back to normal mode first so the auto-hide countdown can restart;
+      // createNpc() then drives the HUD with "enviando…"/"enviado".
+      updateHud({ mode: 'normal' });
+      createNpc(name);
+    }),
+  );
 
-  ipcMain.on('hud:npc-cancel', () => {
-    closeNpcHud();
-    hideHud(true);
-  });
+  ipcMain.on(
+    'hud:npc-cancel',
+    guardedOn(() => {
+      closeNpcHud();
+      hideHud(true);
+    }),
+  );
 
-  ipcMain.on('hud:close', () => {
-    // Leaving NPC mode through the HUD's X must reset the mode, or the next
-    // send keeps the input open and the auto-hide never restarts.
-    closeNpcHud();
-    hideHud(true);
-  });
+  ipcMain.on(
+    'hud:close',
+    guardedOn(() => {
+      // Leaving NPC mode through the HUD's X must reset the mode, or the next
+      // send keeps the input open and the auto-hide never restarts.
+      closeNpcHud();
+      hideHud(true);
+    }),
+  );
 
   // Renderer diagnostics (capture keystrokes, capture start/end). Validated
   // and capped again here: the renderer is the untrusted side of the bridge.
-  ipcMain.on('log:event', (_event, message) => {
-    if (typeof message !== 'string' || !message) return;
-    logEvent(message.slice(0, LOG_MAX_MESSAGE));
-  });
+  ipcMain.on(
+    'log:event',
+    guardedOn((_event, message) => {
+      if (typeof message !== 'string' || !message) return;
+      logEvent(message.slice(0, LOG_MAX_MESSAGE));
+    }),
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -1628,6 +1913,7 @@ function whenReady() {
     registerIpc();
     createWindow();
     createTray();
+    watchDisplays();
     registerShortcuts();
     if (state.bootError) {
       setStatus('error', state.bootError);
@@ -1691,9 +1977,16 @@ module.exports = {
   applyPairCode,
   resetShortcuts,
   clampName,
+  nameKey,
+  findDuplicateNames,
   pickColor,
   isHexColor,
   validateWebhookUrl,
+  buildNpcCommand,
+  hudHeightForSlots,
+  secretStorageMode,
+  prepareConfigForDisk,
+  readSecretFromDisk,
   buildIconPng,
   crc32,
 };

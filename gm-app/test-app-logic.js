@@ -18,6 +18,12 @@ const {
   validateShortcutSet,
   swapSlots,
   findFreeAccelerator,
+  buildNpcCommand,
+  hudHeightForSlots,
+  findDuplicateNames,
+  secretStorageMode,
+  prepareConfigForDisk,
+  readSecretFromDisk,
 } = require('./main.js');
 
 let passed = 0;
@@ -509,6 +515,107 @@ test('25. normalizeConfig descarta secret so de espacos', () => {
   assert.strictEqual(normalizeConfig({ secret: '   ' }).secret, '');
   assert.strictEqual(normalizeConfig({ secret: '  abc  ' }).secret, 'abc');
   assert.strictEqual(normalizeConfig({ secret: 42 }).secret, '');
+});
+
+console.log('\nNPC atômico');
+
+// 26. A new NPC is one `create` command carrying the colour and instant.
+test('26. buildNpcCommand gera create com color e at', () => {
+  assert.deepStrictEqual(
+    buildNpcCommand({ name: 'Kasane', color: '#3498DB', at: 1234, id: 'uuid-1' }),
+    { v: 1, cmd: 'create', name: 'Kasane', color: '#3498DB', at: 1234, id: 'uuid-1' },
+  );
+  const generated = buildNpcCommand({ name: 'Aoi', color: '#E74C3C' });
+  assert.strictEqual(generated.cmd, 'create');
+  assert.strictEqual(generated.name, 'Aoi');
+  assert.strictEqual(generated.color, '#E74C3C');
+  assert.strictEqual(typeof generated.at, 'number');
+  assert.strictEqual(typeof generated.id, 'string');
+  assert.ok(generated.id.length > 0);
+});
+
+console.log('\nHUD: altura por slots');
+
+// 27. One slot keeps 160; nine grow (and never pass the 260 ceiling).
+test('27. hudHeightForSlots cresce e respeita 160..260', () => {
+  assert.strictEqual(hudHeightForSlots(1), 160);
+  assert.strictEqual(hudHeightForSlots(0), 160);
+  const nine = hudHeightForSlots(9);
+  assert.ok(nine > 160, `9 slots deveriam passar de 160 (foi ${nine})`);
+  assert.ok(nine <= 260, `9 slots deveriam caber em 260 (foi ${nine})`);
+  assert.strictEqual(hudHeightForSlots(100), 260);
+  // Monotonic: each extra slot adds a row until the cap.
+  assert.ok(hudHeightForSlots(3) > hudHeightForSlots(2));
+});
+
+console.log('\nnomes duplicados');
+
+// 28. Duplicates ignore case and surrounding whitespace.
+test('28. findDuplicateNames detecta Kasane/kasane e aceita distintos', () => {
+  assert.deepStrictEqual(
+    findDuplicateNames([{ name: 'Kasane ' }, { name: 'kasane' }]),
+    ['Kasane'],
+  );
+  assert.deepStrictEqual(
+    findDuplicateNames([{ name: 'Kasane' }, { name: 'Aoi' }, { name: 'Yue' }]),
+    [],
+  );
+  assert.deepStrictEqual(
+    findDuplicateNames([{ name: ' Kasane ' }, { name: 'Aoi' }, { name: 'KASANE' }]),
+    ['Kasane'],
+  );
+  assert.deepStrictEqual(findDuplicateNames([]), []);
+});
+
+console.log('\nsecret no disco');
+
+/** Stand-in for Electron safeStorage: reversible, no real crypto needed. */
+const stubSafeStorage = {
+  encrypt: (secret) => Buffer.from(`enc:${secret}`, 'utf8').toString('base64'),
+  decrypt: (encoded) =>
+    Buffer.from(encoded, 'base64').toString('utf8').replace(/^enc:/, ''),
+};
+
+// 29. With encryption available the disk holds `secretEnc` and no plaintext.
+test('29. secret cifrado quando safeStorage disponível (round-trip)', () => {
+  assert.strictEqual(secretStorageMode(true, 'abc'), 'encrypted');
+  assert.strictEqual(secretStorageMode(false, 'abc'), 'plain');
+  assert.strictEqual(secretStorageMode(true, ''), 'empty');
+
+  const config = { webhookUrl: WEBHOOK, secret: 's3cr3t-value', slots: [], activeSlot: 1 };
+  const disk = prepareConfigForDisk(config, {
+    available: true,
+    encrypt: stubSafeStorage.encrypt,
+  });
+  assert.strictEqual(disk.secretEnc, stubSafeStorage.encrypt('s3cr3t-value'));
+  assert.strictEqual(Object.prototype.hasOwnProperty.call(disk, 'secret'), false);
+  assert.strictEqual(Object.prototype.hasOwnProperty.call(disk, 'secretPlain'), false);
+  // The source object keeps its plaintext for this process's lifetime only.
+  assert.strictEqual(config.secret, 's3cr3t-value');
+
+  const reloaded = JSON.parse(JSON.stringify(disk));
+  assert.strictEqual(
+    readSecretFromDisk(reloaded, { available: true, decrypt: stubSafeStorage.decrypt }),
+    's3cr3t-value',
+  );
+});
+
+// 30. Without encryption the text stays, flagged so the UI can warn.
+test('30. secretPlain quando safeStorage indisponível', () => {
+  const config = { secret: 'legacy-secret', slots: [] };
+  const disk = prepareConfigForDisk(config, { available: false });
+  assert.strictEqual(disk.secret, 'legacy-secret');
+  assert.strictEqual(disk.secretPlain, true);
+  assert.strictEqual(Object.prototype.hasOwnProperty.call(disk, 'secretEnc'), false);
+
+  assert.strictEqual(
+    readSecretFromDisk(disk, { available: false }),
+    'legacy-secret',
+  );
+
+  // An empty secret writes neither field.
+  const empty = prepareConfigForDisk({ secret: '' }, { available: true });
+  assert.deepStrictEqual(empty, {});
 });
 
 if (failures.length > 0) {
