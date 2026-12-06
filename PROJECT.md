@@ -1,6 +1,6 @@
 # OpenRecapper — objetivos e estado do projeto
 
-Documento de organização. Atualizado em 2026-12-01.
+Documento de organização. Atualizado em 2026-12-06.
 
 Base do trabalho: `b87654a`. Branch principal: `main`.
 
@@ -63,6 +63,24 @@ Evidência bruta em `D:\RPG\openrecapper-r7-evidence\`.
 - Teclado numérico mapeado por tecla física (`num0`–`num9`, `numadd`, `numsub`, `nummult`,
   `numdiv`, `numdec`).
 
+### Instalação e provisionamento — bot `1.3.0` / app `1.1.0`
+
+- **NPC atômico**: o app manda um único `create` (`{ cmd: 'create', name, color, at, id }`)
+  e o bot registra e ativa com o mesmo timestamp — um `add` sem `as` não pode mais
+  acontecer. Requer bot 1.3.0.
+- **Canal de controle autoprovisionado**: sem `CONTROL_CHANNEL_ID`, o `/pair` cria
+  `#openrecapper-control` (privado), grava o id em `data/control-channel.json` e o
+  bridge passa a ouvi-lo sem reiniciar.
+- **Segredo autogerado**: sem `CONTROL_SECRET`, o boot gera 32 bytes hex em
+  `data/control-secret` (0600); precedência env → arquivo → geração.
+- **`--register` sem Node no host**: `node dist/index.js --register` dentro do
+  container registra os slash commands e encerra antes do gateway.
+- **Instalação sem suporte**: `setup.ps1` (`-Help`, `-WhatIf`) carrega a imagem tar,
+  pergunta token/Application ID/Deepgram sem eco, cria `.env` com backup e sobe o
+  container; `SETUP.md` guia a pessoa não técnica.
+- **App**: segredo cifrado com `safeStorage` (keystore do SO) quando disponível;
+  `secretPlain` só no fallback; IPC valida o remetente; nomes duplicados recusados.
+
 ## 4. Estado atual
 
 | Item | Valor |
@@ -70,9 +88,12 @@ Evidência bruta em `D:\RPG\openrecapper-r7-evidence\`.
 | `main` | Branch principal, publicado no `origin`; base do trabalho em `b87654a` (contagem em `git log`) |
 | `stability/p0` | `baf9584` — só os 19 commits de estabilidade |
 | `feat/character-mode` | `ecc3f09` — diff isolado das features de personagem |
-| Produção | imagem `localhost/openrecapper:pair`, container `openrecapper` |
+| Bot | `1.3.0` (`package.json`); release traz a imagem em tar para `podman load` |
+| App | `1.1.0` (`gm-app/package.json`), Electron 38 |
+| Releases | `gm-app` (`OpenRecapper-GM-Setup-1.1.0.exe`) e bot `1.3.0` (imagem em tar) |
+| Instalação | `setup.ps1` (`-Help`, `-WhatIf`) + `SETUP.md` para operador não técnico |
+| Produção | imagem `localhost/openrecapper:<tag>`, container `openrecapper` |
 | Montagens | `recordings/` e `data/` (obrigatórias) |
-| App | `gm-app/`, Electron 38, 15 arquivos |
 | Testes do bot | 137 checkmarks |
 | Testes do app | 24 aceleradores + 13 lógica + 6 assinatura |
 
@@ -80,13 +101,15 @@ Evidência bruta em `D:\RPG\openrecapper-r7-evidence\`.
 
 Em ordem de impacto:
 
-1. **Instalador NSIS** — sem isso o GM precisa de Node e `npm install`.
+1. **Instalador tudo-em-um** — o NSIS já existe (`OpenRecapper-GM-Setup-1.1.0.exe`);
+   falta um pacote que também leve o bot, sem depender de passos separados.
 2. **Cenas / páginas de slots** — campanhas com mais de 9 vozes.
 3. **Timeline para jogadores** — hoje só a DM troca de personagem no meio da sessão.
 4. **Persistir NPCs criados no app** — hoje vivem no processo e somem no restart.
-5. **Start/stop no app** — stop exige trava (duplo toque), porque encerra a gravação.
-6. **R2 real** — upload nunca foi validado contra um bucket de verdade.
-7. **Export/backup de config** e início automático com o Windows.
+5. **Configuração em abas** — Setup/Roster/Atalhos/Avançado, como no `DESIGN.md`.
+6. **Start/stop no app** — stop exige trava (duplo toque), porque encerra a gravação.
+7. **R2 real** — upload nunca foi validado contra um bucket de verdade.
+8. **Export/backup de config** e início automático com o Windows.
 
 ## 6. Limites conhecidos
 
@@ -94,9 +117,14 @@ Em ordem de impacto:
   bidirecional (Tailscale ou similar).
 - **Teclado numérico exige NumLock ligado.** Com NumLock desligado o Windows entrega
   `End`/`Arrow`, e o atalho registrado como `num1` não dispara.
-- **Permissões do bot**: Gerenciar Webhooks (para `/pair` criar o webhook) e Gerenciar
-  Mensagens (para apagar os comandos do canal de controle).
+- **Permissões do bot**: Gerenciar Canais (para o `/pair` criar o canal de controle), Gerenciar
+  Webhooks (para criar o webhook) e Gerenciar Mensagens (para apagar os comandos do canal de
+  controle). Sem Gerenciar Canais, o `/pair` explica e o caminho antigo (`CONTROL_CHANNEL_ID`)
+  continua valendo.
 - **O token do webhook passou pelo chat**; deve ser regenerado.
+- **O segredo de controle** fica em `data/control-secret` (0600) quando não vem do env; no app
+  é cifrado com `safeStorage` quando o SO oferece keystore, com fallback em texto puro avisado
+  na UI.
 - **R2 não configurado** no ambiente atual; a transcrição e os resumos funcionam sem ele.
 
 ## 7. Decisões de arquitetura

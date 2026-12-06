@@ -31,11 +31,15 @@ configuração em abas, captura de atalhos, cenas, bandeja e instalador.
 Uma segunda `BrowserWindow`, sempre visível durante a mesa:
 
 - **Frameless** e `alwaysOnTop`, sem barra de título; arrastável pela faixa.
-- Tamanho pequeno, cantos arredondados, fundo escuro translúcido.
+- Tamanho pequeno, cantos arredondados, fundo escuro translúcido; a **altura
+  acompanha o número de slots** (a faixa não deixa espaço vazio nem corta o
+  último slot).
 - **Some sozinho em 3 s** depois de mostrar um envio (fade/`setOpacity`), e volta
   ao apertar um atalho.
 - Mostra: **rótulo atual**, **cor do slot**, **faixa dos slots** (1..9 com o ativo
-  destacado) e **status** (enviado / erro / pendente).
+  destacado) e **status** (enviado / erro / pendente). O `activeSlot` é
+  persistido junto da configuração, então o HUD reabre no mesmo slot após um
+  restart.
 - Clique no HUD abre a janela de configuração.
 - `contextIsolation: true`, `nodeIntegration: false`, `sandbox: true`; todo o
   estado vem pelo preload, como na janela principal.
@@ -47,7 +51,7 @@ A janela principal passa a ter quatro abas:
 | Aba | Conteúdo |
 | --- | --- |
 | **Setup** | código `ocrpair:`, DM no servidor, webhook, secret |
-| **Roster** | slots (nome, cor, atalho capturado, ativar/remover), NPCs |
+| **Roster** | slots (nome, cor, atalho capturado, ativar/remover), NPCs; nomes duplicados recusados (comparação sem caixa e sem espaços) |
 | **Atalhos** | DM, novo NPC, reenviar, pausar tudo |
 | **Avançado** | caminho do config, importar/exportar JSON, log de envios |
 
@@ -75,9 +79,15 @@ sem duplicar regra.
 
 ### 2.4 NPC no HUD
 
-O prompt de NPC migra para o HUD: um campo minúsculo sobreposto, focado quando o
-atalho de NPC é apertado. Enter confirma e já ativa; Esc cancela. A janela de
-configuração deixa de ser necessária para criar NPC.
+**Feito na 1.1.0.** O prompt de NPC vive no HUD: um campo minúsculo sobreposto,
+focado quando o atalho de NPC é apertado. Enter confirma e já ativa; Esc cancela.
+A janela de configuração deixa de ser necessária para criar NPC.
+
+O NPC é enviado como **um único `create` atômico** (`{ cmd: 'create', name, color,
+at, id }`): o bot registra o NPC e troca o rótulo com o mesmo `at`. Antes eram um
+`add` seguido de um `as`, e uma rede lenta podia deixar o `add` aplicado sem o
+`as`, criando o NPC sem ativá-lo. O `create` exige **bot 1.3.0+**; um app novo
+contra um bot antigo não cria NPC.
 
 ### 2.5 Cenas
 
@@ -99,6 +109,23 @@ configuração deixa de ser necessária para criar NPC.
 - **electron-builder**, alvo `nsis` (Windows) e `dmg`/`AppImage` depois.
 - Ícone gerado pelo próprio app (`buildIconPng` já existe no main).
 - Atualização manual: baixar e rodar; sem auto-update no primeiro ciclo.
+
+O alvo **NSIS já existe**: as releases trazem `OpenRecapper-GM-Setup-<versão>.exe`
+(até 1.1.0). O que falta é o **instalador tudo-em-um**, que também leve o bot e
+não dependa de um pacote separado.
+
+### 2.8 Segurança
+
+- O segredo compartilhado é gravado **cifrado** com `safeStorage` do Electron
+  (keystore do SO: DPAPI no Windows), como `secretEnc` em base64. O texto puro
+  nunca sobrevive ao `saveConfig` quando a cifra está disponível.
+- `secretPlain: true` só aparece quando `safeStorage` **não está disponível** ou
+  a cifra falha; nesse caso o texto fica em `secret` e a UI avisa que ele está
+  em texto puro. Um blob ilegível vira segredo vazio (o app pede de novo).
+- **IPC valida o remetente**: todo handler/`on` passa por um guarda que confere se
+  a URL do frame é `file:` dentro do diretório do app, recusando (e logando) o
+  resto. As janelas usam `contextIsolation: true`, `nodeIntegration: false`,
+  `sandbox: true`, sem devtools nem webview.
 
 ## 3. Modelo de config alvo
 
@@ -144,6 +171,9 @@ Regras:
   atuais; `normalizeConfig` já faz o caminho sem perder dados.
 - Duplicata é proibida no conjunto todo (todos os slots de todas as cenas +
   dm + npc + resend + pause).
+- Em disco o segredo não aparece como `"secret"`: vira `"secretEnc"` (base64 do
+  blob do `safeStorage`). Só quando a cifra não está disponível ele fica em
+  `"secret"` com `"secretPlain": true`.
 
 ## 4. Limite honesto
 
@@ -158,10 +188,11 @@ prometer confirmação.
 
 | Fase | Entrega | Estado |
 | --- | --- | --- |
-| 0 | Janela única, atalhos globais, webhook assinado, `/pair`, roster | **existe** |
-| 1 | `accelerator.js` compartilhado + captura estilo jogo + Salvar explícito | **existe** |
-| 2 | HUD separado, frameless, always-on-top, fade em 3 s, faixa de slots | **feito** |
-| 3 | Configuração em abas, NPC no HUD | falta |
-| 4 | Cenas (páginas de 9, PageUp/PageDown), bandeja com modo e pausa | falta |
-| 5 | Instalador electron-builder, export/import de config | falta |
-| 6 | Canal de retorno (Tailscale ou equivalente) e status “aplicado” | falta |
+| 0 | Janela única, atalhos globais, webhook assinado, `/pair`, roster | **feito** |
+| 1 | `accelerator.js` compartilhado + captura estilo jogo + Salvar explícito | **feito** |
+| 2 | HUD separado, frameless, always-on-top, fade em 3 s, faixa adaptativa de slots, `activeSlot` persistido | **feito** (1.0.x) |
+| 3 | NPC no HUD com `create` atômico; nomes duplicados recusados | **feito** (1.1.0) |
+| 4 | Configuração em abas | falta |
+| 5 | Cenas (páginas de 9, PageUp/PageDown), bandeja com modo e pausa | falta |
+| 6 | Instalador electron-builder (NSIS existe; **tudo-em-um** falta), export/import de config | parcial |
+| 7 | Canal de retorno (Tailscale ou equivalente) e status "aplicado" | falta |

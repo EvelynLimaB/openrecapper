@@ -22,7 +22,7 @@ optionally emails it to your group.
 - **`/set-summary-channel`** — Choose which text channel session summaries are posted in (`set`/`clear`/`show`); defaults to the channel where `/record` ran.
 - **`/dm`** — Choose which user is the DM/Narrator for **this server** (`set`/`show`/`clear`, Manage Server). The per-guild choice wins; `CHARACTER_DM_USER_IDS` stays as the fallback for servers that never set one.
 - **`/openrecapper-issue`** — Describe a bug, feature, or idea and have it filed as a GitHub issue.
-- **`/pair`** — Generate a one-time setup code for the [GM desktop app](#gm-desktop-app).
+- **`/pair`** — Generate a one-time setup code for the [GM desktop app](#gm-desktop-app). It also provisions the private control channel and the shared secret when they are not configured.
 - **Real-time transcription** — Live transcript streamed to a text channel as people talk.
 - **Batch transcription** — High-quality Deepgram Nova-3 transcription with speaker diarization on stop.
 - **Per-utterance character labels** — The final transcript labels each utterance with the character that was active when the utterance **began**, from a timestamped timeline of switches (DM, player characters, NPCs).
@@ -49,14 +49,19 @@ optionally emails it to your group.
 
 ## GM desktop app
 
-A small Electron tray app for the GM lives in [`gm-app/`](gm-app/). It runs on
-the GM's own machine and talks to the bot only by POSTing signed commands to a
-webhook in a private control channel — no gateway round-trip, and nothing
-listening for inbound connections.
+A small Electron tray app for the GM (current version **1.1.0**) lives in
+[`gm-app/`](gm-app/). It runs on the GM's own machine and talks to the bot only
+by POSTing signed commands to a webhook in a private control channel — no
+gateway round-trip, and nothing listening for inbound connections.
 
 Setup is two steps: run `/pair` in the server (needs Manage Server) to get a
 one-time setup code, then paste that code into the app. The app fills in the
-webhook URL, the shared secret, and the DM.
+webhook URL, the shared secret, and the DM. The secret is kept encrypted with
+the OS keystore (`safeStorage`) when the platform provides one; only where that
+is unavailable is it stored in plain text, flagged as `secretPlain`, and the app
+warns about it. Creating an NPC sends a single **atomic `create`** command — the
+bot registers the NPC and switches to it with the same timestamp — which needs
+bot **1.3.0** or newer.
 
 Default hotkeys:
 
@@ -125,21 +130,43 @@ host but **outbound HTTPS**: no open ports, no port forwarding, no VPN.
    R2 uploads are grouped under folders named for these meetings, e.g.
    `recordings/SIG-FPT/YYYY-MM-DD/...`.
 
-   **Control bridge for the GM app** *(optional)*: create a **private** text
-   channel that only the GM can read, and give the bot **View Channel** +
-   **Manage Messages** there (it deletes each command message once applied).
-   Set `CONTROL_CHANNEL_ID` and `CONTROL_SECRET` in `.env` — a long random
-   secret, identical in the app. `/pair` additionally needs **Manage Webhooks**
-   in that channel to create the setup webhook; without it the code simply omits
-   the webhook URL and the GM pastes it in manually. Keep the channel private:
-   the bridge only accepts messages that arrive through a webhook (not from
-   normal users), but anyone who can manage webhooks there can mint one, and the
-   secret is the second gate.
+   **Control bridge for the GM app** *(optional)*: the bot needs a **private**
+   text channel for the signed hotkey messages, and `/pair` can create it for
+   you. Run `/pair` with **Manage Channels**; when `CONTROL_CHANNEL_ID` is not
+   set, the bot creates `#openrecapper-control` (private: `@everyone` cannot see
+   it, while the bot and whoever ran `/pair` can), stores its id in
+   `data/control-channel.json`, and the bridge listens to it on the next message
+   — no restart. The bot needs **View Channel** + **Manage Messages** there (it
+   deletes each command message once applied). `/pair` additionally needs
+   **Manage Webhooks** in that channel to create the setup webhook; without it
+   the code simply omits the webhook URL and the GM pastes it in manually. If
+   `CONTROL_CHANNEL_ID` is set but the channel no longer exists, `/pair` reports
+   the error instead of silently creating a second channel.
+
+   The shared `CONTROL_SECRET` is resolved in this order: the `CONTROL_SECRET`
+   environment variable when non-empty, then `data/control-secret`, then a
+   freshly generated 32-byte hex secret written to `data/control-secret` (mode
+   `0600` where the platform honours it). The value is never logged, only the
+   fact that it was generated. An explicit env value always wins; to rotate a
+   generated secret, delete `data/control-secret`, restart the bot, and run
+   `/pair` again.
+
+   Keep the channel private: the bridge only accepts messages that arrive
+   through a webhook (not from normal users), but anyone who can manage webhooks
+   there can mint one, and the secret is the second gate. **Keep both clocks on
+   NTP** (bot host and the GM's machine), because commands carry the key-press
+   timestamp — a skewed clock shifts labels.
 
 3. **Register slash commands** (against your own app)
    ```bash
    npm run register
    ```
+   If you only have the container (no Node or `tsx` on the host), register from
+   inside it instead — the process exits before contacting the gateway:
+   ```bash
+   podman run --rm --env-file .env localhost/openrecapper:1.3.0 node dist/index.js --register
+   ```
+   `npm run register` and `--register` run the same `registerCommands()` code.
 
 4. **Run**
    ```bash
@@ -148,6 +175,33 @@ host but **outbound HTTPS**: no open ports, no port forwarding, no VPN.
    npm run build   # compile TypeScript to dist/
    npm start       # node dist/index.js
    ```
+
+### Installation without a technical background
+
+[`SETUP.md`](SETUP.md) is a step-by-step guide for a non-technical operator:
+create the Discord application, invite the bot, run the installer, `/record`,
+`/pair`, install the GM app and test it — with what to expect and what to do at
+each failure. On Windows with Podman, [`setup.ps1`](setup.ps1) automates it: it
+checks `podman`, loads `openrecapper-image.tar`, asks for the bot token,
+Application ID and Deepgram key **without echoing them**, writes `.env` from
+`.env.example` (never overwriting without a `.env.bak-<timestamp>` backup),
+creates `data/` and `recordings/`, starts the container with both binds and
+`--restart unless-stopped`, registers the slash commands inside the container,
+and prints the next steps. Use `setup.ps1 -Help` for usage or
+`setup.ps1 -WhatIf` to only describe what it would do.
+
+## Releases
+
+Two kinds of release are published:
+
+- **`gm-app`** — the GM desktop app installer, `OpenRecapper-GM-Setup-<version>.exe`
+  (current **1.1.0**).
+- **Bot image** — from **1.3.0** on, the bot release ships the container image as
+  a tar for machines without a build toolchain:
+  ```bash
+  podman load -i openrecapper-image.tar
+  ```
+  Building from the [`Dockerfile`](Dockerfile) still works as before.
 
 ## Bot permissions
 
@@ -267,6 +321,7 @@ src/
 ├── client.ts                         # Shared Discord client reference
 ├── config.ts                         # Environment config
 ├── register-commands.ts              # Slash command registration script
+├── register-mode.ts                  # `--register` detection for container-only installs
 ├── commands/                         # /record /record-access /stop /status /schedule
 │                                     #   /test-schedule /set-summary-channel /dm /pair
 │                                     #   /openrecapper-issue /grapevine
@@ -296,6 +351,8 @@ src/
     ├── dm-store.ts                   # Per-guild DM/Narrator (env fallback)
     ├── character-mode-service.ts     # Speaker labels + per-utterance label timeline
     ├── control-bridge.ts             # Signed webhook hotkeys from the GM app
+    ├── control-channel-store.ts      # Per-guild control channel provisioned by /pair
+    ├── control-secret-store.ts       # CONTROL_SECRET resolution + generated fallback
     └── campaign-terms-service.ts     # Curated campaign keyterms for Deepgram
 ```
 
