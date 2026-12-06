@@ -5,6 +5,63 @@ All notable changes to OpenRecapper are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-06
+
+Primeira versão instalável por quem não tem suporte técnico: o bot provisiona o
+que antes exigia edição manual de `.env` e passos fora do Discord.
+
+> **Nota histórica:** entradas anteriores a 1.0.0 nunca foram registradas, e a
+> 1.2.0 (ponte de controle, painel ao vivo de personagens, campanha) saiu sem
+> entrada neste arquivo. As funcionalidades dela estão listadas abaixo porque é a
+> primeira versão em que aparecem documentadas; a 1.3.0 corrige e completa o
+> fluxo de instalação em cima delas.
+
+### Added
+- **`--register` sem Node no host** — `node dist/index.js --register` registra os
+  slash commands e encerra antes de conectar ao gateway, então
+  `podman run --rm --env-file .env <imagem> node dist/index.js --register`
+  funciona numa máquina que só tem o container. A lógica de registro virou
+  `registerCommands()` (`src/register-commands.ts`), sem efeitos colaterais ao
+  ser importada; `npm run register` continua funcionando.
+- **Autoprovisionamento do canal de controle** — sem `CONTROL_CHANNEL_ID`, o
+  `/pair` cria `#openrecapper-control` (privado: `@everyone` sem **View
+  Channel**, bot e quem rodou o comando com acesso), grava o id em
+  `data/control-channel.json` e segue. Exige **Manage Channels**; sem a permissão
+  o `/pair` explica o que fazer e o caminho antigo (definir a variável) continua
+  valendo.
+- **Segredo de controle autogerado** — sem `CONTROL_SECRET`, o boot gera 32
+  bytes aleatórios (hex), grava em `data/control-secret` (0600 quando possível) e
+  loga apenas "control secret gerado em data/control-secret". Boots seguintes
+  reutilizam o mesmo valor, então o app continua pareado.
+- **`setup.ps1`** — instalador para Windows/Podman: verifica o podman, carrega
+  `openrecapper-image.tar`, pergunta token/Application ID/chave Deepgram **sem
+  eco**, cria `.env` a partir de `.env.example` (nunca sobrescreve sem backup
+  `.env.bak-<timestamp>`), cria `data/` e `recordings/`, sobe o container com os
+  dois binds e `--restart unless-stopped`, roda o `--register` dentro do
+  container e imprime os próximos passos. `-Help` e `-WhatIf` apenas descrevem.
+- **`SETUP.md`** — passo a passo para pessoa não técnica: criar a aplicação no
+  Developer Portal, convidar o bot, rodar o script, `/record`, `/pair`, instalar
+  o app do GM e testar, com o que esperar em cada etapa e o que fazer quando
+  falha.
+
+### Changed
+- A ponte de controle resolve o canal **na hora de cada mensagem**, a partir de
+  `CONTROL_CHANNEL_ID` **ou** de `data/control-channel.json`, e o listener é
+  registrado sempre (dormante enquanto não houver canal). Assim o `/pair` passa a
+  valer sem reiniciar o bot. O segredo também é resolvido por um único módulo
+  compartilhado com o `/pair`.
+- `/pair` não exige mais `CONTROL_CHANNEL_ID`/`CONTROL_SECRET` preenchidos; quando
+  a variável de segredo não existe, a mensagem deixa de sugerir "configure no
+  `.env`" e passa a indicar o arquivo gerado.
+
+### Fixed
+- O registro de comandos importado por `src/index.ts` não dispara mais a chamada
+  REST no import (antes, importar o módulo já registrava e já validava a config).
+
+### Documentation
+- Changelog passa a incluir a entrada 1.3.0 e a nota sobre as versões que nunca
+  foram registradas.
+
 ## [Unreleased]
 
 ### Fixed
@@ -79,7 +136,8 @@ Security and reliability hardening patch following the 2026-06-22 review.
   companion relay, optional S3/R2 archival, scheduled auto-join, auto-stop, and
   DAVE E2EE support.
 
-[Unreleased]: https://github.com/The-Yak-Collective/openrecapper/compare/v1.1.1...HEAD
+[Unreleased]: https://github.com/The-Yak-Collective/openrecapper/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/The-Yak-Collective/openrecapper/compare/v1.1.1...v1.3.0
 [1.1.1]: https://github.com/The-Yak-Collective/openrecapper/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/The-Yak-Collective/openrecapper/releases/tag/v1.1.0
 [1.0.0]: https://github.com/The-Yak-Collective/openrecapper/releases/tag/v1.0.0

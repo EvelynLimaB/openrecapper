@@ -7,6 +7,8 @@ import {
   SpeakerMode,
 } from './character-mode-service';
 import { WorkerManager } from './worker-manager';
+import { resolveControlSecret } from './control-secret-store';
+import { getControlChannelIds } from './control-channel-store';
 
 /**
  * Control bridge (phase 1).
@@ -108,10 +110,42 @@ export type ControlBridgeLogger = (message: string) => void;
 
 export interface ControlBridgeHandlerOptions {
   secret: string;
-  channelId: string;
+  /**
+   * Channel id from `CONTROL_CHANNEL_ID`. Optional: `/pair` can provision a
+   * channel at runtime, which arrives through `getChannelIds`.
+   */
+  channelId?: string;
+  /**
+   * Evaluated on every message (not once at boot) so a channel created by
+   * `/pair` is accepted immediately, without restarting the bot.
+   */
+  getChannelIds?: () => readonly string[];
   deps?: Partial<ControlBridgeDeps>;
   now?: () => number;
   logger?: ControlBridgeLogger;
+}
+
+/**
+ * Channel ids the bridge accepts. Empty means "not provisioned yet": the
+ * listener stays registered but ignores everything until `/pair` runs.
+ */
+export function resolveAllowedChannelIds(
+  configuredChannelId: string | null | undefined,
+  dynamicChannelIds: readonly string[] = [],
+): Set<string> {
+  const ids = new Set<string>();
+
+  if (configuredChannelId) {
+    ids.add(configuredChannelId);
+  }
+
+  for (const id of dynamicChannelIds) {
+    if (id) {
+      ids.add(id);
+    }
+  }
+
+  return ids;
 }
 
 type CommandTarget =
@@ -535,7 +569,20 @@ export function createControlBridgeHandler(
         return;
       }
 
-      if (!message.channelId || message.channelId !== options.channelId) {
+      if (!message.channelId) {
+        return;
+      }
+
+      // Resolved per message: `/pair` can provision the channel while the bot
+      // is running, and an operator can edit the store file by hand.
+      const allowedChannelIds = resolveAllowedChannelIds(
+        options.channelId,
+        options.getChannelIds?.() ?? [],
+      );
+
+      // No channel yet: the listener is registered but dormant. `/pair`
+      // creates one and the very next message is accepted.
+      if (allowedChannelIds.size === 0 || !allowedChannelIds.has(message.channelId)) {
         return;
       }
 
@@ -586,22 +633,22 @@ export function createControlBridgeHandler(
 /**
  * Register the bridge on the live client.
  *
- * Disabled (with a single log line, no listener) unless BOTH CONTROL_CHANNEL_ID
- * and CONTROL_SECRET are configured, so the bot keeps working unchanged for
- * operators who do not use it.
+ * The listener is ALWAYS registered; whether a message is accepted is decided
+ * per message from `CONTROL_CHANNEL_ID` plus the channels `/pair` provisioned
+ * in `data/control-channel.json`. That is what makes `/pair` work without a
+ * restart. The secret is resolved once here (environment value, else the
+ * generated one persisted under `data/`), shared with `/pair`.
  */
 export function startControlBridge(client: Client): void {
-  const channelId = Config.CONTROL_CHANNEL_ID;
-  const secret = Config.CONTROL_SECRET;
+  const configuredChannelId = Config.CONTROL_CHANNEL_ID;
+  const secret = resolveControlSecret();
+  const getChannelIds = () => getControlChannelIds();
 
-  if (!channelId || !secret) {
-    console.log(
-      '[ControlBridge] Disabled (set CONTROL_CHANNEL_ID and CONTROL_SECRET to enable).',
-    );
-    return;
-  }
-
-  const handler = createControlBridgeHandler({ channelId, secret });
+  const handler = createControlBridgeHandler({
+    channelId: configuredChannelId,
+    getChannelIds,
+    secret,
+  });
 
   client.on(Events.MessageCreate, (message) => {
     // The handler swallows its own errors; the catch is a last-resort guard so a
@@ -611,5 +658,21 @@ export function startControlBridge(client: Client): void {
     });
   });
 
-  console.log(`[ControlBridge] Listening on channel ${channelId}`);
+  if (configuredChannelId) {
+    console.log(`[ControlBridge] Listening on channel ${configuredChannelId}`);
+    return;
+  }
+
+  const provisioned = getChannelIds();
+
+  if (provisioned.length > 0) {
+    console.log(
+      `[ControlBridge] Listening on the /pair channel ${provisioned.join(', ')}`,
+    );
+    return;
+  }
+
+  console.log(
+    '[ControlBridge] Listening; no control channel yet (run /pair to create one).',
+  );
 }

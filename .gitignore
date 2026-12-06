@@ -3,6 +3,8 @@ dist/
 recordings/
 data/
 .env
+.env.bak-*
+openrecapper-image.tar
 *.pcm
 *.wav
 grapevine-routes.json

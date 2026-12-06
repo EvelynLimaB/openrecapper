@@ -1,13 +1,21 @@
 import {
   SlashCommandBuilder,
   ChatInputCommandInteraction,
+  Client,
   PermissionFlagsBits,
   MessageFlags,
   Channel,
+  ChannelType,
+  Guild,
   TextChannel,
 } from 'discord.js';
 import { Config } from '../config';
 import { CharacterModeService } from '../services/character-mode-service';
+import { resolveControlSecret } from '../services/control-secret-store';
+import {
+  getControlChannelForGuild,
+  setControlChannel,
+} from '../services/control-channel-store';
 
 /**
  * `/pair` — emit a single setup code the GM desktop app can import.
@@ -36,6 +44,8 @@ export const PAIR_CODE_PREFIX = 'ocrpair:';
 export const PAIR_CODE_VERSION = 1;
 export const MAX_PAIR_SLOTS = 9;
 export const PAIR_WEBHOOK_NAME = 'OpenRecapper GM App';
+/** Name of the private channel `/pair` creates when none is configured. */
+export const CONTROL_CHANNEL_NAME = 'openrecapper-control';
 
 export interface PairSlot {
   slot: number;
@@ -118,12 +128,133 @@ export function decodePairCode(code: string): PairPayload {
   return payload;
 }
 
-function describeMissingEnv(variable: string, howTo: string): string {
+/**
+ * Guidance shown when `/pair` cannot provision the private control channel by
+ * itself. Kept explicit: the operator's fallback is always "create it and set
+ * CONTROL_CHANNEL_ID", which works exactly like it did before 1.3.0.
+ */
+function describeProvisionFailure(
+  reason: 'manage-channels' | 'unknown',
+): string {
+  if (reason === 'manage-channels') {
+    return [
+      'I could not create the private control channel because I lack the **Manage Channels** permission in this server.',
+      '',
+      'Either grant the bot **Manage Channels** and run `/pair` again, or create a private text channel yourself and set `CONTROL_CHANNEL_ID=<channel id>` in the bot `.env` (then restart the bot).',
+    ].join('\n');
+  }
+
   return [
-    `Missing **${variable}** on the bot.`,
-    howTo,
-    'Add it to the bot `.env`, restart the bot, then run `/pair` again.',
+    'I could not create the private control channel (Discord rejected the request).',
+    '',
+    'Create a private text channel yourself and set `CONTROL_CHANNEL_ID=<channel id>` in the bot `.env`, then restart the bot and run `/pair` again.',
   ].join('\n');
+}
+
+type ProvisionResult =
+  | { ok: true; channel: TextChannel }
+  | { ok: false; reason: 'manage-channels' | 'unknown' };
+
+async function resolveGuild(
+  interaction: ChatInputCommandInteraction,
+  guildId: string,
+): Promise<Guild | null> {
+  if (interaction.guild) {
+    return interaction.guild;
+  }
+
+  try {
+    return await interaction.client.guilds.fetch(guildId);
+  } catch (err) {
+    console.error('[PAIR] Could not fetch the guild:', err);
+    return null;
+  }
+}
+
+/**
+ * Create `#openrecapper-control`: private to @everyone, readable by the bot
+ * (which also needs Manage Webhooks for the setup webhook) and by whoever ran
+ * `/pair`.
+ */
+async function provisionControlChannel(
+  interaction: ChatInputCommandInteraction,
+  guildId: string,
+): Promise<ProvisionResult> {
+  const guild = await resolveGuild(interaction, guildId);
+  const botUser = interaction.client.user;
+
+  if (!guild || !botUser) {
+    return { ok: false, reason: 'unknown' };
+  }
+
+  let botMember = guild.members.me;
+
+  if (!botMember) {
+    try {
+      botMember = await guild.members.fetch(botUser.id);
+    } catch (err) {
+      console.error('[PAIR] Could not resolve the bot member:', err);
+      return { ok: false, reason: 'unknown' };
+    }
+  }
+
+  if (!botMember.permissions.has(PermissionFlagsBits.ManageChannels)) {
+    return { ok: false, reason: 'manage-channels' };
+  }
+
+  try {
+    const channel = await guild.channels.create({
+      name: CONTROL_CHANNEL_NAME,
+      type: ChannelType.GuildText,
+      topic: 'OpenRecapper control bridge. Keep this channel private.',
+      reason:
+        'OpenRecapper /pair: private control channel for the GM desktop app',
+      permissionOverwrites: [
+        {
+          id: guild.roles.everyone.id,
+          deny: [PermissionFlagsBits.ViewChannel],
+        },
+        {
+          id: botUser.id,
+          allow: [
+            PermissionFlagsBits.ViewChannel,
+            PermissionFlagsBits.SendMessages,
+            PermissionFlagsBits.ReadMessageHistory,
+            PermissionFlagsBits.ManageWebhooks,
+          ],
+        },
+        {
+          id: interaction.user.id,
+          allow: [
+            PermissionFlagsBits.ViewChannel,
+            PermissionFlagsBits.SendMessages,
+          ],
+        },
+      ],
+    });
+
+    if (!channel.isTextBased() || !('fetchWebhooks' in channel)) {
+      return { ok: false, reason: 'unknown' };
+    }
+
+    return { ok: true, channel: channel as TextChannel };
+  } catch (err) {
+    console.error('[PAIR] Could not create the control channel:', err);
+    return { ok: false, reason: 'unknown' };
+  }
+}
+
+async function fetchControlChannel(
+  client: Client,
+  channelId: string,
+): Promise<Channel | null> {
+  try {
+    return await client.channels.fetch(channelId);
+  } catch (err) {
+    // Deleted channel, wrong id, or the bot lost access: treat as "not there".
+    console.error('[PAIR] Could not fetch the control channel:', err);
+    return null;
+  }
 }
 
 function resolveChannelGuildId(channel: Channel): string | null {
@@ -190,47 +321,65 @@ export const pairCommand = {
     }
 
     const guildId = interaction.guildId;
+    // Environment value wins; otherwise the channel `/pair` provisioned on an
+    // earlier run; otherwise we create one now. No manual channel setup needed.
+    const configuredChannelId = Config.CONTROL_CHANNEL_ID;
+    const secret = resolveControlSecret();
 
-    if (!Config.CONTROL_CHANNEL_ID) {
+    let channelId =
+      configuredChannelId || getControlChannelForGuild(guildId) || '';
+    let channel: Channel | null = channelId
+      ? await fetchControlChannel(interaction.client, channelId)
+      : null;
+    const notes: string[] = [];
+
+    if (!channel && configuredChannelId) {
+      // An explicit id that no longer exists is a configuration error, not an
+      // invitation to create a second channel the app does not know about.
       await interaction.reply({
-        content: describeMissingEnv(
-          'CONTROL_CHANNEL_ID',
-          'It must be the id of the private channel the GM desktop app posts to. Copy the channel id (Discord: right-click the channel > Copy Channel ID) and set `CONTROL_CHANNEL_ID=<id>`.',
-        ),
+        content: `Could not find the control channel \`${configuredChannelId}\` from \`CONTROL_CHANNEL_ID\`. Make sure the bot is a member of that server and that the id is correct, or remove \`CONTROL_CHANNEL_ID\` from the bot \`.env\` (then restart) and run \`/pair\` again to let the bot create one.`,
         flags: MessageFlags.Ephemeral,
       });
       return;
-    }
-
-    if (!Config.CONTROL_SECRET) {
-      await interaction.reply({
-        content: describeMissingEnv(
-          'CONTROL_SECRET',
-          'It must be a long random string shared by the bot and the app, e.g. `openssl rand -hex 32`. Set `CONTROL_SECRET=<value>` (never commit the real value).',
-        ),
-        flags: MessageFlags.Ephemeral,
-      });
-      return;
-    }
-
-    let channel: Channel | null = null;
-    try {
-      channel = await interaction.client.channels.fetch(Config.CONTROL_CHANNEL_ID);
-    } catch (err) {
-      console.error('[PAIR] Could not fetch the control channel:', err);
     }
 
     if (!channel) {
-      await interaction.reply({
-        content: `Could not find the control channel \`${Config.CONTROL_CHANNEL_ID}\`. Make sure the bot is a member of that server and that \`CONTROL_CHANNEL_ID\` is correct, then try again.`,
-        flags: MessageFlags.Ephemeral,
-      });
-      return;
+      const result = await provisionControlChannel(interaction, guildId);
+
+      if (!result.ok) {
+        await interaction.reply({
+          content: describeProvisionFailure(result.reason),
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+
+      channel = result.channel;
+      channelId = result.channel.id;
+
+      try {
+        setControlChannel(guildId, channelId);
+      } catch (err) {
+        console.error('[PAIR] Could not persist the control channel:', err);
+        await interaction.reply({
+          content: [
+            `I created <#${channelId}> but could not save it to \`data/control-channel.json\`, so the control bridge will not listen to it.`,
+            `Check that the bot can write its \`data/\` directory, or set \`CONTROL_CHANNEL_ID=${channelId}\` in the bot \`.env\` and restart the bot.`,
+          ].join('\n'),
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+
+      notes.push(
+        `Created the private channel <#${channelId}> for the control bridge: @everyone cannot see it, the bot and you can. Nothing else to configure.`,
+        '',
+      );
     }
 
     if (resolveChannelGuildId(channel) !== guildId) {
       await interaction.reply({
-        content: `The control channel \`${Config.CONTROL_CHANNEL_ID}\` does not belong to this server, so a code generated here would not work. Run \`/pair\` in the server that owns the control channel.`,
+        content: `The control channel \`${channelId}\` does not belong to this server, so a code generated here would not work. Run \`/pair\` in the server that owns the control channel.`,
         flags: MessageFlags.Ephemeral,
       });
       return;
@@ -238,7 +387,7 @@ export const pairCommand = {
 
     if (!channel.isTextBased() || !('fetchWebhooks' in channel)) {
       await interaction.reply({
-        content: `The control channel \`${Config.CONTROL_CHANNEL_ID}\` is not a text channel. Set \`CONTROL_CHANNEL_ID\` to a text channel the bot can post in.`,
+        content: `The control channel \`${channelId}\` is not a text channel. Set \`CONTROL_CHANNEL_ID\` to a text channel the bot can post in, or let the bot create one by removing it.`,
         flags: MessageFlags.Ephemeral,
       });
       return;
@@ -247,10 +396,17 @@ export const pairCommand = {
     const textChannel = channel as TextChannel;
     const { url: webhookUrl, created } = await resolveWebhookUrl(textChannel);
 
+    if (!Config.CONTROL_SECRET) {
+      notes.push(
+        '`CONTROL_SECRET` was not set, so the bot generated one and saved it to `data/control-secret`. The code below already carries it; keep that file.',
+        '',
+      );
+    }
+
     const payload = buildPairPayload({
       webhookUrl,
-      secret: Config.CONTROL_SECRET,
-      channelId: Config.CONTROL_CHANNEL_ID,
+      secret,
+      channelId,
       guildId,
       dmUserId: CharacterModeService.resolveDm(guildId).userId,
       characters: CharacterModeService.getCharacters(),
@@ -260,6 +416,7 @@ export const pairCommand = {
     const lines: string[] = [
       '**OpenRecapper GM app setup code**',
       '',
+      ...notes,
       '1. Open the desktop app and choose **Import**.',
       '2. Paste the code below (it is one single line).',
       '',
@@ -284,7 +441,9 @@ export const pairCommand = {
     }
 
     lines.push(
-      'This code contains the control secret and a webhook URL, so it works like a password: do not share it or post it in public channels. If it leaks, rotate `CONTROL_SECRET` and run `/pair` again.',
+      Config.CONTROL_SECRET
+        ? 'This code contains the control secret and a webhook URL, so it works like a password: do not share it or post it in public channels. If it leaks, rotate `CONTROL_SECRET` and run `/pair` again.'
+        : 'This code contains the control secret and a webhook URL, so it works like a password: do not share it or post it in public channels. If it leaks, delete `data/control-secret`, restart the bot and run `/pair` again.',
     );
 
     await interaction.reply({
