@@ -38,6 +38,13 @@ contextBridge.exposeInMainWorld('gm', {
   /** Resend the last command with the same `at`/`id`. */
   resend: () => ipcRenderer.invoke('command:resend'),
 
+  /**
+   * Global accelerators consume the key before the window sees it, so a
+   * capture has to release them first and restore them when it ends.
+   */
+  suspendHotkeys: () => ipcRenderer.invoke('hotkeys:suspend'),
+  resumeHotkeys: () => ipcRenderer.invoke('hotkeys:resume'),
+
   hide: () => ipcRenderer.invoke('window:hide'),
 
   onState: (callback) => subscribe('state', callback),

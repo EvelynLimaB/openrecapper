@@ -284,6 +284,87 @@ test('8e. normalizeConfig corrige hud invalido', () => {
   });
 });
 
+console.log('\nshortcut capture state');
+
+const Accelerator = require('./accelerator.js');
+
+// 9. begin() activates; a modifier keeps capturing.
+test('9. begin ativa e modificador mantém', () => {
+  const capture = Accelerator.createCaptureState();
+  capture.begin();
+  assert.strictEqual(capture.isActive(), true);
+  const result = capture.handle({ key: 'Control', code: 'ControlLeft', ctrlKey: true });
+  assert.deepStrictEqual(result, { action: 'keep' });
+  assert.strictEqual(capture.isActive(), true);
+});
+
+// 10. Escape cancels and deactivates.
+test('10. Escape devolve cancel e desativa', () => {
+  const capture = Accelerator.createCaptureState();
+  capture.begin();
+  assert.deepStrictEqual(capture.handle({ key: 'Escape', code: 'Escape' }), { action: 'cancel' });
+  capture.cancel();
+  assert.strictEqual(capture.isActive(), false);
+});
+
+// 11. Backspace commits an empty accelerator (shortcut disabled).
+test('11. Backspace devolve commit com string vazia', () => {
+  const capture = Accelerator.createCaptureState();
+  capture.begin();
+  assert.deepStrictEqual(capture.handle({ key: 'Backspace', code: 'Backspace' }), {
+    action: 'commit',
+    accelerator: '',
+  });
+});
+
+// 12. A valid combination commits the canonical accelerator.
+test('12. combinação válida devolve commit', () => {
+  const capture = Accelerator.createCaptureState();
+  capture.begin();
+  const result = capture.handle({
+    key: '5',
+    code: 'Digit5',
+    ctrlKey: true,
+    altKey: true,
+    shiftKey: true,
+  });
+  assert.deepStrictEqual(result, { action: 'commit', accelerator: 'Control+Alt+Shift+5' });
+});
+
+// 13. cancel() deactivates; later events keep.
+test('13. cancel desativa', () => {
+  const capture = Accelerator.createCaptureState();
+  capture.begin();
+  capture.cancel();
+  assert.strictEqual(capture.isActive(), false);
+  assert.deepStrictEqual(capture.handle({ key: 'Escape' }), { action: 'keep' });
+});
+
+// 14. finish() deactivates and emits the commit exactly once.
+test('14. finish desativa e não emite duas vezes', () => {
+  const capture = Accelerator.createCaptureState();
+  capture.begin();
+  assert.deepStrictEqual(capture.finish('Control+Alt+5'), {
+    action: 'commit',
+    accelerator: 'Control+Alt+5',
+  });
+  assert.strictEqual(capture.isActive(), false);
+  assert.deepStrictEqual(capture.finish('Control+Alt+6'), { action: 'keep' });
+});
+
+// 15. begin() twice does not duplicate state; one capture, one commit.
+test('15. begin duas vezes não duplica estado', () => {
+  const capture = Accelerator.createCaptureState();
+  capture.begin();
+  capture.begin();
+  assert.strictEqual(capture.isActive(), true);
+  assert.deepStrictEqual(capture.finish('Control+Alt+7'), {
+    action: 'commit',
+    accelerator: 'Control+Alt+7',
+  });
+  assert.deepStrictEqual(capture.finish('Control+Alt+8'), { action: 'keep' });
+});
+
 if (failures.length > 0) {
   console.error(`\n${failures.length} falha(s) de ${passed + failures.length} asserções.`);
   process.exitCode = 1;

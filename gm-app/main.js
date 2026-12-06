@@ -653,6 +653,13 @@ let tray = null;
 let iconImage = null;
 let quitting = false;
 
+/**
+ * While the renderer captures a new shortcut, the registered accelerators are
+ * unregistered: `globalShortcut` consumes the key at the OS level, so the
+ * window would never receive the `keydown` for an already registered combo.
+ */
+let shortcutsSuspended = false;
+
 // ---------------------------------------------------------------------------
 // HUD window state
 // ---------------------------------------------------------------------------
@@ -1250,6 +1257,28 @@ function applyAlwaysOnTop(value) {
   if (win && !win.isDestroyed()) win.setAlwaysOnTop(Boolean(value));
 }
 
+/**
+ * Release every global accelerator so the focused window receives the keys.
+ * Idempotent: calling it twice only unregisters once.
+ */
+function suspendShortcuts() {
+  if (!electron) return;
+  shortcutsSuspended = true;
+  electron.globalShortcut.unregisterAll();
+}
+
+/**
+ * Re-register from the current config after a capture. Idempotent: a no-op
+ * unless `suspendShortcuts()` ran first, so a stray resume cannot double up.
+ */
+function resumeShortcuts() {
+  if (!shortcutsSuspended) return;
+  shortcutsSuspended = false;
+  // registerShortcuts() reads state.config, so a save made during the capture
+  // (which skipped registration) is applied here with the new accelerators.
+  registerShortcuts();
+}
+
 // ---------------------------------------------------------------------------
 // IPC
 // ---------------------------------------------------------------------------
@@ -1328,7 +1357,9 @@ function handleSaveConfig(draft) {
   } else if (hud && !hud.isDestroyed()) {
     hud.setBounds(hudBounds());
   }
-  registerShortcuts();
+  // During a capture the shortcuts stay unregistered; resumeShortcuts()
+  // re-registers them from this new config afterwards.
+  if (!shortcutsSuspended) registerShortcuts();
   refreshTray();
 
   return saveConfig(next)
@@ -1372,7 +1403,7 @@ async function importSetup(rawCode) {
   }
 
   applyAlwaysOnTop(next.alwaysOnTop);
-  registerShortcuts();
+  if (!shortcutsSuspended) registerShortcuts();
   refreshTray();
   // Never log the code or the secret.
   console.log('imported setup code');
@@ -1409,6 +1440,18 @@ function registerIpc() {
   ipcMain.handle('npc:create', (_event, name) => createNpc(name));
 
   ipcMain.handle('command:resend', () => resendLast());
+
+  // Shortcut capture: the renderer suspends the global accelerators while it
+  // listens for a keydown, then resumes once the capture ends.
+  ipcMain.handle('hotkeys:suspend', () => {
+    suspendShortcuts();
+    return { ok: true };
+  });
+
+  ipcMain.handle('hotkeys:resume', () => {
+    resumeShortcuts();
+    return { ok: true };
+  });
 
   ipcMain.handle('window:hide', () => {
     if (win && !win.isDestroyed()) win.hide();

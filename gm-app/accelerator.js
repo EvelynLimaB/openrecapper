@@ -306,8 +306,54 @@
     return isNumpadKey(parts[parts.length - 1]);
   }
 
+  /**
+   * Capture state machine for the renderer's "Alterar" control. Pure: no
+   * Electron, no DOM. The caller feeds keyboard events and acts on the
+   * returned `{ action: 'keep' | 'commit' | 'cancel', accelerator? }` events.
+   *
+   * `handle()` does not deactivate on `commit`: the renderer still has to
+   * check the value for duplicates and may keep capturing, so it calls
+   * `finish(value)` only once it accepts the value.
+   */
+  function createCaptureState() {
+    let active = false;
+    let emitted = false; // finish() emits at most one commit per session
+
+    return {
+      begin() {
+        // Also re-arms an active session without accumulating state.
+        active = true;
+        emitted = false;
+      },
+      handle(event) {
+        if (!active) return { action: 'keep' };
+        const result = acceleratorFromEvent(event);
+        if (result === null) return { action: 'keep' };
+        if (result === 'CANCEL') return { action: 'cancel' };
+        return { action: 'commit', accelerator: result };
+      },
+      cancel() {
+        active = false;
+        return { action: 'cancel' };
+      },
+      isActive() {
+        return active;
+      },
+      finish(value) {
+        if (!active || emitted) return { action: 'keep' };
+        emitted = true;
+        active = false;
+        return {
+          action: 'commit',
+          accelerator: typeof value === 'string' ? value : '',
+        };
+      },
+    };
+  }
+
   return {
     acceleratorFromEvent,
+    createCaptureState,
     parseAccelerator,
     normalizeAccelerator,
     isValidAccelerator,

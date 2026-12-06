@@ -187,44 +187,88 @@ function validateDrafts() {
 // Shortcut capture control
 // ---------------------------------------------------------------------------
 
-function beginCapture(control) {
+/** How long a capture waits for a valid key before giving up. */
+const CAPTURE_TIMEOUT_MS = 20000;
+
+/**
+ * Serialise suspend/resume IPC: a cancel followed quickly by a new capture
+ * must resume before it suspends again, never after.
+ */
+let hotkeyQueue = Promise.resolve();
+function queueHotkey(task) {
+  hotkeyQueue = hotkeyQueue.then(task, task);
+  return hotkeyQueue;
+}
+
+async function beginCapture(control) {
   if (capture) capture.cancel();
 
-  let done = false;
+  const machine = Accelerator.createCaptureState();
+  machine.begin();
+  let resumed = false;
+  let timer = null;
 
-  function finish(commit, value) {
-    if (done) return;
-    done = true;
+  function releaseHotkeys() {
+    if (resumed) return;
+    resumed = true;
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    // Queued after the suspend (and after any previous capture's resume), so
+    // the order is always suspend → resume.
+    queueHotkey(() => api.resumeHotkeys()).catch(() => {});
+  }
+
+  function teardown() {
     window.removeEventListener('keydown', onKey, true);
     window.removeEventListener('mousedown', onOutside, true);
-    capture = null;
-    if (commit) {
-      control.value = value || '';
-      if (typeof control.onCommit === 'function') control.onCommit(control.value);
+    window.removeEventListener('blur', onBlur);
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
     }
+    if (capture && capture.machine === machine) capture = null;
+  }
+
+  function cancelCapture() {
+    if (!machine.isActive()) return;
+    machine.cancel();
+    teardown();
+    releaseHotkeys();
+    control.paint();
+  }
+
+  function commitCapture(value) {
+    const event = machine.finish(value);
+    if (event.action !== 'commit') return;
+    teardown();
+    releaseHotkeys();
+    control.value = event.accelerator;
+    if (typeof control.onCommit === 'function') control.onCommit(control.value);
     control.paint();
   }
 
   function onKey(event) {
-    if (done) return;
+    if (!machine.isActive()) return;
     // While capturing the window owns every key: nothing leaks to the app.
     event.preventDefault();
     event.stopPropagation();
 
     if (event.key === 'Tab') {
-      finish(false);
+      cancelCapture();
       return;
     }
 
-    const result = Accelerator.acceleratorFromEvent(event);
-    if (result === null) return; // modifier, dead key or lone invalid key
-    if (result === 'CANCEL') {
-      finish(false);
+    const result = machine.handle(event);
+    if (result.action === 'keep') return; // modifier, dead key or lone invalid key
+    if (result.action === 'cancel') {
+      cancelCapture();
       return;
     }
 
-    if (result !== '') {
-      const duplicate = findDuplicate(control.id, result);
+    if (result.accelerator !== '') {
+      const duplicate = findDuplicate(control.id, result.accelerator);
       if (duplicate) {
         control.status.textContent = `Já usado em ${duplicate.label}. Escolha outra combinação.`;
         control.status.classList.add('error');
@@ -234,15 +278,19 @@ function beginCapture(control) {
       }
     }
 
-    finish(true, result);
+    commitCapture(result.accelerator);
   }
 
   function onOutside(event) {
     if (control.root.contains(event.target)) return;
-    finish(false);
+    cancelCapture();
   }
 
-  capture = { control, cancel: () => finish(false) };
+  function onBlur() {
+    cancelCapture();
+  }
+
+  capture = { control, machine, cancel: cancelCapture };
 
   control.root.classList.add('capturing');
   control.kbd.classList.remove('empty');
@@ -251,8 +299,26 @@ function beginCapture(control) {
   control.status.classList.remove('error');
   control.button.disabled = true;
 
+  // Release the OS-level shortcuts before listening: an already registered
+  // combo is consumed by `globalShortcut` and never reaches this window's
+  // keydown. If the IPC fails, capture anyway — a free combo still works.
+  try {
+    await queueHotkey(() => api.suspendHotkeys());
+  } catch {
+    // continue with the capture
+  }
+  if (!machine.isActive()) return; // cancelled or replaced while suspending
+
+  timer = setTimeout(() => {
+    if (!machine.isActive()) return;
+    cancelCapture();
+    control.status.textContent = 'Captura expirada — tente de novo.';
+    control.status.classList.add('error');
+  }, CAPTURE_TIMEOUT_MS);
+
   window.addEventListener('keydown', onKey, true);
   window.addEventListener('mousedown', onOutside, true);
+  window.addEventListener('blur', onBlur);
 }
 
 function createShortcutControl({ id, label, value, onCommit }) {
