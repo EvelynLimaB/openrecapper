@@ -288,6 +288,39 @@ function testModeServiceTimeline(): void {
       'Timeline snapshot is an isolated copy',
     );
 
+    // An explicit `at` (as sent by the control bridge) is used verbatim.
+    // The snapshot is sorted by `at`, so locate the entry by label.
+    CharacterModeService.setMode(
+      guildId,
+      voiceChannelId,
+      dmUserId,
+      'character',
+      'Conrad',
+      1_234_567,
+    );
+    assert(
+      CharacterModeService.getTimelineSnapshot(guildId, voiceChannelId)
+        .get(dmUserId)
+        .find((entry) => entry.label === 'Conrad')?.at === 1_234_567,
+      'setMode stamps the timeline with an explicit `at`',
+    );
+
+    // An unusable `at` falls back to the bot clock.
+    CharacterModeService.setMode(
+      guildId,
+      voiceChannelId,
+      dmUserId,
+      'character',
+      'Guava',
+      0,
+    );
+    assert(
+      CharacterModeService.getTimelineSnapshot(guildId, voiceChannelId)
+        .get(dmUserId)
+        .find((entry) => entry.label === 'Guava')?.at === fakeNow,
+      'setMode falls back to Date.now() for a zero/non-finite `at`',
+    );
+
     CharacterModeService.clearSession(guildId, voiceChannelId);
     assert(
       CharacterModeService.getTimelineSnapshot(guildId, voiceChannelId).size === 0,

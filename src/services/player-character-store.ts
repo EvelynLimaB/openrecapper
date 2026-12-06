@@ -116,6 +116,11 @@ export function resetPlayerCharacterCache(): void {
  * is missing, falls back to the legacy `campaign: ''` entry written before
  * campaigns existed. A campaign other than '' therefore inherits the player's
  * old default until they pick a character in that campaign.
+ *
+ * An entry with `characterName: ''` is a TOMBSTONE: the player explicitly chose
+ * "no character" for that campaign. It resolves to null and — unlike a missing
+ * entry — does NOT fall back to the legacy `campaign: ''` entry, otherwise the
+ * cleared character would resurrect on the next lookup.
  */
 export function getPersistedPlayerCharacter(
   guildId: string,
@@ -132,7 +137,9 @@ export function getPersistedPlayerCharacter(
       entry.userId === userId,
   );
 
-  if (exact) return exact.characterName;
+  if (exact) {
+    return exact.characterName === '' ? null : exact.characterName;
+  }
 
   if (campaignName !== '') {
     const legacy = list.find(
@@ -142,7 +149,9 @@ export function getPersistedPlayerCharacter(
         entry.userId === userId,
     );
 
-    if (legacy) return legacy.characterName;
+    if (legacy) {
+      return legacy.characterName === '' ? null : legacy.characterName;
+    }
   }
 
   return null;
@@ -176,9 +185,15 @@ function persist(): void {
 }
 
 /**
- * Set (or clear, when `characterName` is null) a player's persisted character
- * for a campaign. Idempotent: re-setting the same name only refreshes
- * `updatedAt` if nothing else changed.
+ * Set (or clear, when `characterName` is null or blank) a player's persisted
+ * character for a campaign.
+ *
+ * Clearing writes a TOMBSTONE (`characterName: ''`) instead of removing the
+ * entry: removing it would make `getPersistedPlayerCharacter` fall back to the
+ * legacy `campaign: ''` entry and resurrect the character the player just
+ * cleared. Setting a real name overwrites the tombstone in place.
+ *
+ * Idempotent: re-setting the same value leaves `updatedAt` untouched.
  *
  * Only the (guildId, campaign, userId) entry is touched: a write in a real
  * campaign never rewrites or removes the legacy `campaign: ''` entry, and
@@ -197,6 +212,9 @@ export function setPersistedPlayerCharacter(
   }
 
   const campaignName = typeof campaign === 'string' ? campaign : '';
+  const trimmed =
+    typeof characterName === 'string' ? characterName.trim() : '';
+  const storedName = trimmed;
 
   withStoreLock(() => {
     const list = getAll();
@@ -207,24 +225,9 @@ export function setPersistedPlayerCharacter(
         entry.userId === userId,
     );
 
-    if (characterName === null) {
-      if (idx === -1) return;
-      list.splice(idx, 1);
-      persist();
-      return;
-    }
-
-    const trimmed = characterName.trim();
-    if (!trimmed) {
-      if (idx === -1) return;
-      list.splice(idx, 1);
-      persist();
-      return;
-    }
-
     if (idx !== -1) {
-      if (list[idx].characterName === trimmed) return;
-      list[idx].characterName = trimmed;
+      if (list[idx].characterName === storedName) return;
+      list[idx].characterName = storedName;
       list[idx].updatedAt = new Date().toISOString();
       persist();
       return;
@@ -234,7 +237,7 @@ export function setPersistedPlayerCharacter(
       guildId,
       campaign: campaignName,
       userId,
-      characterName: trimmed,
+      characterName: storedName,
       updatedAt: new Date().toISOString(),
     });
     persist();

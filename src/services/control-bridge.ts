@@ -23,16 +23,22 @@ import { WorkerManager } from './worker-manager';
  *
  *   ocr:<b64url(json)>.<b64url(hmac_sha256(b64url(json), CONTROL_SECRET))>
  *
- *   json = { "v": 1, "cmd": "as" | "add", "name": string, "at": number,
- *            "id": string, "color"?: "#RRGGBB" }
+ *   json = { "v": 1, "cmd": "as" | "add" | "create", "name": string,
+ *            "at": number, "id": string, "color"?: "#RRGGBB" }
+ *
+ * `create` registers a dynamic character and switches to it in one pass, with
+ * the same `at`: the app no longer needs `add` followed by `as` (two webhook
+ * posts whose ordering is not guaranteed — a reordered `as` used to be dropped
+ * because the character did not exist yet).
  *
  * Security notes:
  * - Only messages carrying `webhookId` are accepted: a normal user (or a bot
  *   using its own identity) cannot drive the bridge even in the private channel.
  * - The signature is checked against the base64url segment, before any JSON is
  *   parsed, with a constant-time comparison.
- * - Commands are de-duplicated by `id`, because Discord webhook posts can be
- *   retried by the app.
+ * - Commands are de-duplicated by `id` once they apply, because Discord webhook
+ *   posts can be retried by the app. A rejected command is NOT remembered, so
+ *   a corrected retry with the same id still goes through.
  * - The channel must be private; the secret must never be committed.
  */
 
@@ -47,7 +53,7 @@ const DM_ALIASES = new Set(['dm', 'narrador', 'narrator']);
 
 export interface ControlCommandPayload {
   v: 1;
-  cmd: 'as' | 'add';
+  cmd: 'as' | 'add' | 'create';
   name: string;
   at: number;
   id: string;
@@ -78,12 +84,17 @@ export interface ControlSessionLike {
  */
 export interface ControlBridgeDeps {
   getActiveSessions(): ControlSessionLike[];
+  /**
+   * `atMs` is the instant the switch happened on the app's clock, already
+   * validated against the bot's clock by the bridge. Omitted means "now".
+   */
   setMode(
     guildId: string,
     voiceChannelId: string,
     userId: string,
     mode: SpeakerMode,
     characterName: string | null,
+    atMs?: number,
   ): unknown;
   resolveDm(guildId: string): { userId: string | null; source: string };
   getCharacter(name: string): CharacterDefinition | null;
@@ -191,7 +202,7 @@ export function parseCommand(value: unknown): ControlCommandPayload | null {
     return null;
   }
 
-  if (cmd !== 'as' && cmd !== 'add') {
+  if (cmd !== 'as' && cmd !== 'add' && cmd !== 'create') {
     return null;
   }
 
@@ -335,13 +346,14 @@ export function createControlBridgeHandler(
   const deps: ControlBridgeDeps = {
     getActiveSessions: () =>
       WorkerManager.getInstance().getActiveSessions(),
-    setMode: (guildId, voiceChannelId, userId, mode, characterName) =>
+    setMode: (guildId, voiceChannelId, userId, mode, characterName, atMs) =>
       CharacterModeService.setMode(
         guildId,
         voiceChannelId,
         userId,
         mode,
         characterName,
+        atMs,
       ),
     resolveDm: (guildId) => CharacterModeService.resolveDm(guildId),
     getCharacter: (name) => CharacterModeService.getCharacter(name),
@@ -367,12 +379,12 @@ export function createControlBridgeHandler(
   const applyCommand = async (
     payload: ControlCommandPayload,
     message: ControlMessageLike,
-  ): Promise<void> => {
+  ): Promise<boolean> => {
     const guildId = message.guildId ?? null;
 
     if (!guildId) {
       log(`command ${payload.id} ignored: message carries no guild id`);
-      return;
+      return false;
     }
 
     const sessions = deps
@@ -383,7 +395,7 @@ export function createControlBridgeHandler(
       log(
         `command ${payload.id} ignored: no active recording session in guild ${guildId}`,
       );
-      return;
+      return false;
     }
 
     if (sessions.length > 1) {
@@ -393,7 +405,7 @@ export function createControlBridgeHandler(
       log(
         `command ${payload.id} ignored: ${sessions.length} active sessions in guild ${guildId}; phase 1 cannot disambiguate`,
       );
-      return;
+      return false;
     }
 
     const session = sessions[0];
@@ -409,6 +421,12 @@ export function createControlBridgeHandler(
       );
     }
 
+    // Only trust the app's instant while both clocks agree. A label stamped
+    // with a skewed `at` would land at the wrong point of the recording, so
+    // the bot's own clock is used instead (undefined -> Date.now()).
+    const atMs =
+      Math.abs(skew) <= MAX_CLOCK_SKEW_MS ? payload.at : undefined;
+
     if (payload.cmd === 'add') {
       const character = deps.registerDynamicCharacter(
         payload.name,
@@ -417,13 +435,13 @@ export function createControlBridgeHandler(
 
       if (!character) {
         log(`add ignored: invalid character name "${payload.name}"`);
-        return;
+        return false;
       }
 
       log(
         `registered character "${character.name}" (${character.color}); phase 1 keeps it in memory until the process restarts`,
       );
-      return;
+      return true;
     }
 
     const dm = deps.resolveDm(guildId);
@@ -432,14 +450,61 @@ export function createControlBridgeHandler(
       log(
         `command ${payload.id} ignored: no DM configured for guild ${guildId}`,
       );
-      return;
+      return false;
+    }
+
+    // `create` is the atomic replacement for `add` + `as`: one webhook post
+    // registers the character and switches to it with the same `at`, so a
+    // reordered pair can no longer drop the switch. Outside a session it does
+    // nothing at all — not even registering — so a stray command cannot pollute
+    // the character registry.
+    if (payload.cmd === 'create') {
+      if (DM_ALIASES.has(payload.name.trim().toLocaleLowerCase())) {
+        log(
+          `create ignored: "${payload.name}" is a reserved mode; use "as" to switch to it`,
+        );
+        return false;
+      }
+
+      const registered = deps.registerDynamicCharacter(
+        payload.name,
+        payload.color,
+      );
+
+      if (!registered) {
+        log(`create ignored: invalid character name "${payload.name}"`);
+        return false;
+      }
+
+      const created = resolveAsTarget(registered.name, deps);
+
+      if (!created) {
+        log(`create ignored: character "${registered.name}" is not available`);
+        return false;
+      }
+
+      deps.setMode(
+        guildId,
+        session.channelId,
+        dm.userId,
+        created.mode,
+        created.characterName,
+        atMs,
+      );
+
+      log(
+        `applied ${payload.id}: created "${registered.name}" (${registered.color}) and set DM ${dm.userId} -> ${created.mode}` +
+          ` in <#${session.channelId}> (skew ${skew}ms)`,
+      );
+
+      return true;
     }
 
     const target = resolveAsTarget(payload.name, deps);
 
     if (!target) {
       log(`command ${payload.id} ignored: character "${payload.name}" is not configured`);
-      return;
+      return false;
     }
 
     deps.setMode(
@@ -448,6 +513,7 @@ export function createControlBridgeHandler(
       dm.userId,
       target.mode,
       target.characterName,
+      atMs,
     );
 
     log(
@@ -455,6 +521,8 @@ export function createControlBridgeHandler(
         (target.characterName ? ` (${target.characterName})` : '') +
         ` in <#${session.channelId}> (skew ${skew}ms)`,
     );
+
+    return true;
   };
 
   return async (message) => {
@@ -497,9 +565,14 @@ export function createControlBridgeHandler(
         return;
       }
 
-      rememberCommand(seen, payload.id);
+      // Remember the id only once the command actually applied. A rejected
+      // command (no DM, unknown character, ambiguous session) must remain
+      // replayable: the app's retry is the user's only recovery path.
+      const applied = await applyCommand(payload, message);
 
-      await applyCommand(payload, message);
+      if (applied) {
+        rememberCommand(seen, payload.id);
+      }
     } catch (error) {
       log(`unhandled error while processing command: ${describeError(error)}`);
     } finally {

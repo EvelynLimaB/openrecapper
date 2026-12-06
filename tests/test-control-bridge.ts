@@ -45,6 +45,7 @@ interface SetModeCall {
   userId: string;
   mode: string;
   characterName: string | null;
+  atMs?: number;
 }
 
 interface Context {
@@ -61,8 +62,22 @@ function makeContext(
     getActiveSessions: () => [
       { guildId: GUILD_ID, channelId: VOICE_CHANNEL_ID },
     ],
-    setMode: (guildId, voiceChannelId, userId, mode, characterName) => {
-      calls.push({ guildId, voiceChannelId, userId, mode, characterName });
+    setMode: (
+      guildId,
+      voiceChannelId,
+      userId,
+      mode,
+      characterName,
+      atMs,
+    ) => {
+      calls.push({
+        guildId,
+        voiceChannelId,
+        userId,
+        mode,
+        characterName,
+        atMs,
+      });
     },
     resolveDm: () => ({ userId: DM_USER_ID, source: 'guild' }),
     // getCharacter / registerDynamicCharacter intentionally left to the real
@@ -226,6 +241,10 @@ async function run(): Promise<void> {
         calls[0]?.userId === DM_USER_ID &&
         calls[0]?.voiceChannelId === VOICE_CHANNEL_ID,
       '`as Kasane` sets mode=character with the canonical name and resolved DM',
+    );
+    check(
+      calls[0]?.atMs === NOW,
+      '`as Kasane` forwards the app `at` to setMode (label timeline instant)',
     );
     check(deletions() === 1, 'handled command message is deleted');
   }
@@ -405,6 +424,124 @@ async function run(): Promise<void> {
     check(
       calls.length === 1 && calls[0]?.mode === 'character',
       'command with 60s clock skew is still applied (warn only)',
+    );
+    check(
+      calls[0]?.atMs === undefined,
+      'command with 60s clock skew uses the bot clock, not the skewed `at`',
+    );
+  }
+
+  // 15. A rejected command is not remembered: the same id can be retried.
+  {
+    const { handler, calls } = makeContext();
+    const retryId = 'retry-after-rejection';
+
+    await handler(
+      makeMessage(
+        encodeCommand(command({ id: retryId, name: 'Nobody' }), SECRET),
+      ).message,
+    );
+
+    check(
+      calls.length === 0,
+      'rejected command (unknown character) applies nothing',
+    );
+
+    await handler(
+      makeMessage(
+        encodeCommand(command({ id: retryId, name: 'Kasane' }), SECRET),
+      ).message,
+    );
+
+    check(
+      calls.length === 1 && calls[0]?.characterName === 'Kasane',
+      'the same command id applies after a rejection',
+    );
+
+    await handler(
+      makeMessage(
+        encodeCommand(command({ id: retryId, name: 'Kasane' }), SECRET),
+      ).message,
+    );
+
+    check(
+      calls.length === 1,
+      'an applied command id is ignored on a later replay',
+    );
+  }
+
+  // 16. `create` registers the character and applies the mode in one pass.
+  {
+    const { handler, calls } = makeContext();
+    const createId = 'create-mireille-1';
+    const { message } = makeMessage(
+      encodeCommand(
+        command({
+          id: createId,
+          cmd: 'create',
+          name: 'Mireille',
+          color: '#112233',
+        }),
+        SECRET,
+      ),
+    );
+
+    await handler(message);
+
+    const registered = CharacterModeService.getCharacter('Mireille');
+
+    check(
+      registered?.name === 'Mireille' && registered?.color === '#112233',
+      '`create Mireille` registers the dynamic character with its colour',
+    );
+    check(
+      calls.length === 1 &&
+        calls[0]?.mode === 'character' &&
+        calls[0]?.characterName === 'Mireille' &&
+        calls[0]?.userId === DM_USER_ID,
+      '`create Mireille` applies the mode in the same command',
+    );
+    check(
+      calls[0]?.atMs === NOW,
+      '`create` uses the same `at` for the label timeline',
+    );
+
+    // A replayed create with the same id applies nothing new.
+    await handler(
+      makeMessage(
+        encodeCommand(
+          command({
+            id: createId,
+            cmd: 'create',
+            name: 'Mireille',
+            color: '#112233',
+          }),
+          SECRET,
+        ),
+      ).message,
+    );
+
+    check(calls.length === 1, '`create` is de-duplicated once applied');
+  }
+
+  // 17. `create` outside a session neither registers nor applies.
+  {
+    const { handler, calls } = makeContext({
+      getActiveSessions: () => [],
+    });
+    const { message } = makeMessage(
+      encodeCommand(command({ cmd: 'create', name: 'Ghostie' }), SECRET),
+    );
+
+    await handler(message);
+
+    check(
+      calls.length === 0,
+      '`create` without an active session applies nothing',
+    );
+    check(
+      CharacterModeService.getCharacter('Ghostie') === null,
+      '`create` without an active session does not pollute the registry',
     );
   }
 

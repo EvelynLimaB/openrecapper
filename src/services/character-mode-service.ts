@@ -392,12 +392,21 @@ export class CharacterModeService {
     );
   }
 
+  /**
+   * Apply a speaker mode and (for the DM) append it to the label timeline.
+   *
+   * `atMs` is the instant the change happened on the caller's clock. The
+   * signed control bridge passes the app's key-press timestamp so network and
+   * gateway latency never move the label boundary. Omitted (or invalid) means
+   * "now": `appendTimeline` then stamps `Date.now()`.
+   */
   static setMode(
     guildId: string,
     voiceChannelId: string,
     userId: string,
     mode: SpeakerMode,
     characterName: string | null,
+    atMs?: number,
   ): SessionMode {
     const next: SessionMode = {
       guildId,
@@ -427,6 +436,7 @@ export class CharacterModeService {
         voiceChannelId,
         userId,
         presentation,
+        atMs,
       );
     }
 
@@ -521,12 +531,20 @@ export class CharacterModeService {
     return null;
   }
 
-  /** Append a timeline entry, skipping consecutive duplicate labels. */
+  /**
+   * Append a timeline entry, skipping consecutive duplicate labels.
+   *
+   * `atMs` is used verbatim when it is a usable epoch-ms instant; otherwise the
+   * bot's clock (`Date.now()`) stamps the entry. A caller whose clock is far
+   * from the bot's must pass nothing (see the control bridge's skew check), so
+   * a skewed label cannot land at the wrong point of the recording.
+   */
   private static appendTimeline(
     guildId: string,
     voiceChannelId: string,
     userId: string,
     presentation: SpeakerPresentation,
+    atMs?: number,
   ): void {
     const key = this.sessionKey(
       guildId,
@@ -547,7 +565,10 @@ export class CharacterModeService {
     }
 
     entries.push({
-      at: Date.now(),
+      at:
+        typeof atMs === 'number' && Number.isFinite(atMs) && atMs > 0
+          ? atMs
+          : Date.now(),
       label: presentation.label,
       color: presentation.color,
     });

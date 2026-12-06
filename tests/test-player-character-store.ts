@@ -107,19 +107,25 @@ assert(
   'On-disk assignment is missing required fields.',
 );
 
-// 2. null removes the assignment.
+// 2. null writes a tombstone: "explicitly no character" for this bucket.
 setPersistedPlayerCharacter('guild-a', '', 'user-one', null);
 
 assert(
   getPersistedPlayerCharacter('guild-a', '', 'user-one') === null,
-  'Setting null did not remove the assignment.',
+  'Setting null did not clear the assignment.',
 );
 
 const afterRemoval = JSON.parse(fs.readFileSync(storeFile, 'utf8'));
 
 assert(
-  afterRemoval.assignments.length === 0,
-  'Removed assignment is still present on disk.',
+  afterRemoval.assignments.length === 1,
+  'Clearing must keep a tombstone entry instead of removing the assignment.',
+);
+
+assert(
+  afterRemoval.assignments[0].characterName === '' &&
+    typeof afterRemoval.assignments[0].updatedAt === 'string',
+  'Cleared assignment is stored as a tombstone with an updatedAt stamp.',
 );
 
 // 3. Isolation between guilds and between users.
@@ -268,6 +274,29 @@ assert(
   legacyEntries.length === 1 &&
     legacyEntries[0].characterName === 'Kasane',
   'The legacy entry was removed or overwritten on disk.',
+);
+
+// 8b. A tombstone in a real campaign suppresses the legacy fallback: the
+//     player who cleared their character must stay cleared. Setting a real
+//     name again overwrites the tombstone.
+setPersistedPlayerCharacter('guild-tombstone', '', 'user-one', 'Kasane');
+setPersistedPlayerCharacter('guild-tombstone', 'Rosas', 'user-one', null);
+
+assert(
+  getPersistedPlayerCharacter('guild-tombstone', 'Rosas', 'user-one') === null,
+  'A tombstone did not suppress the legacy fallback and resurrected the character.',
+);
+
+assert(
+  getPersistedPlayerCharacter('guild-tombstone', '', 'user-one') === 'Kasane',
+  'Writing a tombstone in a campaign changed the legacy entry.',
+);
+
+setPersistedPlayerCharacter('guild-tombstone', 'Rosas', 'user-one', 'Shiki');
+
+assert(
+  getPersistedPlayerCharacter('guild-tombstone', 'Rosas', 'user-one') === 'Shiki',
+  'A real character name did not overwrite the tombstone.',
 );
 
 // 9. getPlayerCharacter falls back to the persisted value when the session
