@@ -1,15 +1,50 @@
 {
-  "name": "ocr-gm-app",
-  "version": "0.1.0",
+  "name": "openrecapper-gm",
+  "version": "1.0.0",
   "private": true,
-  "description": "OpenRecapper GM desktop controller: global hotkeys that POST signed webhook commands.",
+  "description": "OpenRecapper GM companion",
+  "author": "OpenRecapper",
   "license": "MIT",
   "main": "main.js",
   "scripts": {
     "start": "electron .",
-    "test": "node test-sign.js && node test-accelerator.js && node test-app-logic.js"
+    "test": "node test-sign.js && node test-accelerator.js && node test-app-logic.js",
+    "dist": "electron-builder --win nsis"
+  },
+  "build": {
+    "appId": "com.openrecapper.gm",
+    "productName": "OpenRecapper GM",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "renderer.js",
+      "hud.html",
+      "hud-renderer.js",
+      "hud-preload.js",
+      "index.html",
+      "accelerator.js",
+      "package.json"
+    ],
+    "asar": true,
+    "win": {
+      "target": [
+        "nsis"
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "artifactName": "OpenRecapper-GM-Setup-${version}.exe"
+    }
   },
   "devDependencies": {
-    "electron": "^38.0.0"
+    "electron": "^38.0.0",
+    "electron-builder": "^26.18.0"
   }
 }
