@@ -280,7 +280,8 @@ function normalizeConfig(raw) {
   const activeSlot = Number.parseInt(String(source.activeSlot), 10);
   const config = {
     webhookUrl: typeof source.webhookUrl === 'string' ? source.webhookUrl.trim() : '',
-    secret: typeof source.secret === 'string' ? source.secret : '',
+    // Trimmed: a secret that is only whitespace is not "configured".
+    secret: typeof source.secret === 'string' ? source.secret.trim() : '',
     dmUserId: typeof source.dmUserId === 'string' ? source.dmUserId.trim() : '',
     slots: slots.length > 0 ? slots : DEFAULT_CONFIG.slots.map((s) => ({ ...s })),
     activeSlot: Number.isInteger(activeSlot) ? activeSlot : 0,
@@ -446,26 +447,41 @@ function resetShortcuts(config) {
 function applyPairCode(config, data) {
   const base = normalizeConfig(config);
   const previous = new Map(base.slots.map((s) => [s.slot, s.accelerator]));
+  // '' means "desativado": it is a real value, not a missing one, and it never
+  // clashes with another shortcut, so it is kept out of the duplicate set.
   const used = new Set(
-    [base.hotkeys.dm, base.hotkeys.npc, base.hotkeys.resend].map(acceleratorKey),
+    [base.hotkeys.dm, base.hotkeys.npc, base.hotkeys.resend]
+      .filter((value) => value !== '' && value != null)
+      .map(acceleratorKey),
   );
 
   const slots = [];
   for (const entry of data.slots) {
     const fallback = defaultAccelerator(entry.slot);
-    let accelerator = previous.get(entry.slot) || fallback;
-    if (used.has(acceleratorKey(accelerator))) accelerator = fallback;
-    used.add(acceleratorKey(accelerator));
+    // `has`/`get` instead of `||`: an accelerator explicitly disabled ('') must
+    // stay disabled across a pair import, not be reactivated by the fallback.
+    let accelerator = previous.has(entry.slot) ? previous.get(entry.slot) : fallback;
+    if (accelerator === '' || accelerator == null) {
+      accelerator = '';
+    } else if (used.has(acceleratorKey(accelerator))) {
+      accelerator = fallback;
+    }
+    if (accelerator !== '') used.add(acceleratorKey(accelerator));
     slots.push({ slot: entry.slot, name: entry.name, color: entry.color, accelerator });
   }
 
   const next = {
     ...base,
     secret: data.secret,
-    dmUserId: data.dmUserId || '',
     slots,
     activeSlot: slots[0].slot,
   };
+  // A pair code without dmUserId must not wipe the one already configured.
+  // parsePairCode normalises a missing field to '', so an empty string is
+  // treated the same as absent here.
+  if (typeof data.dmUserId === 'string' && data.dmUserId !== '') {
+    next.dmUserId = data.dmUserId;
+  }
   if (typeof data.webhookUrl === 'string' && data.webhookUrl) {
     next.webhookUrl = data.webhookUrl;
   }
@@ -645,6 +661,9 @@ const state = {
   shortcutErrors: [],
   pending: null, // last command that failed to deliver (kept for Ctrl+Alt+R)
   lastCommand: null,
+  // Set when config.json could not be parsed at boot: the boot status must not
+  // overwrite it, and it is cleared only once the user saves a valid config.
+  bootError: null,
 };
 
 let runtime = null; // { app, BrowserWindow, Tray, Menu, ipcMain, globalShortcut }
@@ -659,6 +678,12 @@ let quitting = false;
  * window would never receive the `keydown` for an already registered combo.
  */
 let shortcutsSuspended = false;
+/**
+ * Safety net for a renderer that dies mid-capture: if nothing resumes the
+ * shortcuts, the global accelerators stay dead until the app is restarted.
+ */
+const SUSPEND_WATCHDOG_MS = 30 * 1000;
+let suspendWatchdog = null;
 
 // ---------------------------------------------------------------------------
 // Diagnostics log
@@ -837,6 +862,10 @@ function createHudWindow() {
   hud.webContents.on('will-navigate', (event) => event.preventDefault());
   hud.webContents.on('will-attach-webview', (event) => event.preventDefault());
   hud.on('close', (event) => {
+    // While the app is running, Alt+F4 on the HUD only hides it (the tray keeps
+    // it alive). During a real quit the close must go through, otherwise
+    // `app.quit()` is cancelled and the process never exits.
+    if (quitting) return;
     event.preventDefault();
     hideHud(true);
   });
@@ -954,6 +983,7 @@ function loadConfig() {
       // ignore: a corrupt config is still replaced on next save
     }
     state.config = normalizeConfig(DEFAULT_CONFIG);
+    state.bootError = 'config.json corrompido (backup config.json.bak)';
     setStatus('error', `config.json ilegível — backup em ${path.basename(backup)}`);
   }
 }
@@ -1047,7 +1077,7 @@ async function deliver(command) {
     hudError(err.message);
     return { ok: false, message: err.message };
   }
-  state.pending = null;
+  if (state.pending === command) state.pending = null;
   logEvent(`send ok: ${command.label} (${command.payload ? command.payload.cmd : '?'})`);
   state.lastLabel = command.label;
   setStatus('ok', `Enviado: ${command.label}`);
@@ -1136,7 +1166,7 @@ function createWindow() {
       sandbox: true,
       spellcheck: false,
       webviewTag: false,
-      devTools: true,
+      devTools: false,
     },
   });
   win.setMenuBarVisibility(false);
@@ -1313,6 +1343,16 @@ function suspendShortcuts() {
   if (!electron) return;
   shortcutsSuspended = true;
   electron.globalShortcut.unregisterAll();
+  // If the renderer never calls resume (crash, closed window, lost IPC), come
+  // back on our own so the GM is never left without hotkeys.
+  if (suspendWatchdog) clearTimeout(suspendWatchdog);
+  suspendWatchdog = setTimeout(() => {
+    suspendWatchdog = null;
+    if (!shortcutsSuspended) return;
+    logEvent('hotkeys: watchdog — resume forçado após 30 s');
+    resumeShortcuts();
+  }, SUSPEND_WATCHDOG_MS);
+  if (typeof suspendWatchdog.unref === 'function') suspendWatchdog.unref();
   logEvent('hotkeys: suspend (atalhos globais liberados)');
 }
 
@@ -1321,6 +1361,10 @@ function suspendShortcuts() {
  * unless `suspendShortcuts()` ran first, so a stray resume cannot double up.
  */
 function resumeShortcuts() {
+  if (suspendWatchdog) {
+    clearTimeout(suspendWatchdog);
+    suspendWatchdog = null;
+  }
   if (!shortcutsSuspended) return;
   shortcutsSuspended = false;
   logEvent('hotkeys: resume');
@@ -1345,7 +1389,8 @@ function handleSaveConfig(draft) {
   if (input.clearSecret === true) {
     next.secret = '';
   } else if (typeof input.secret === 'string' && input.secret.length > 0) {
-    next.secret = input.secret;
+    // Same rule as normalizeConfig: whitespace alone is not a secret.
+    next.secret = input.secret.trim();
   }
   if (Array.isArray(input.slots)) {
     // The UI always sends `accelerator`; validate it strictly instead of
@@ -1361,6 +1406,11 @@ function handleSaveConfig(draft) {
     }
     const slots = normalizeSlots(input.slots);
     if (slots.length === 0) return { ok: false, message: 'Mantenha ao menos um slot no roster' };
+    // normalizeSlots drops nameless/invalid entries: never persist a roster
+    // smaller than the one the user sent without telling them.
+    if (slots.length !== input.slots.length) {
+      return { ok: false, message: 'Mantenha nome em todos os slots' };
+    }
     next.slots = slots;
   }
   if (input.hotkeys && typeof input.hotkeys === 'object' && !Array.isArray(input.hotkeys)) {
@@ -1414,6 +1464,8 @@ function handleSaveConfig(draft) {
 
   return saveConfig(next)
     .then(() => {
+      // A valid save is what clears the corrupt-config warning from boot.
+      state.bootError = null;
       setStatus('ok', 'Configuração salva');
       return { ok: true, state: snapshot() };
     })
@@ -1527,6 +1579,9 @@ function registerIpc() {
   });
 
   ipcMain.on('hud:close', () => {
+    // Leaving NPC mode through the HUD's X must reset the mode, or the next
+    // send keeps the input open and the auto-hide never restarts.
+    closeNpcHud();
     hideHud(true);
   });
 
@@ -1554,6 +1609,9 @@ function whenReady() {
   };
 
   app.setAppUserModelId(APP_ID);
+  // No application menu at all: this also kills the default Ctrl+R (reload)
+  // and Ctrl+Shift+I (devtools) accelerators.
+  electron.Menu.setApplicationMenu(null);
 
   if (!app.requestSingleInstanceLock()) {
     app.quit();
@@ -1571,7 +1629,9 @@ function whenReady() {
     createWindow();
     createTray();
     registerShortcuts();
-    if (!isConfigured(state.config)) {
+    if (state.bootError) {
+      setStatus('error', state.bootError);
+    } else if (!isConfigured(state.config)) {
       setStatus('idle', 'Não configurado: importe o código de setup ou cole webhook + secret');
     } else {
       setStatus('idle', 'Pronto — atalhos ativos');
@@ -1586,6 +1646,14 @@ function whenReady() {
 
   app.on('before-quit', () => {
     quitting = true;
+    if (suspendWatchdog) {
+      clearTimeout(suspendWatchdog);
+      suspendWatchdog = null;
+    }
+    electron.globalShortcut.unregisterAll();
+    // Destroy the HUD directly: its 'close' guard would otherwise cancel
+    // app.quit(), and quitting must not depend on window teardown order.
+    if (hud && !hud.isDestroyed()) hud.destroy();
   });
 
   app.on('will-quit', () => {

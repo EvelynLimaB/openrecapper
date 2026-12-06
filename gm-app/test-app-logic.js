@@ -472,6 +472,45 @@ test('22. findFreeAccelerator nunca devolve Control+Alt+0', () => {
   }
 });
 
+// 23. A slot whose accelerator the GM disabled stays disabled after a pair.
+test('23. applyPairCode preserva atalho desativado ("")', () => {
+  const base = normalizeConfig({
+    webhookUrl: WEBHOOK,
+    secret: 'old-secret',
+    slots: [{ slot: 1, name: 'Velho', color: '#123456', accelerator: '' }],
+  });
+  assert.strictEqual(base.slots[0].accelerator, '');
+  const parsed = parsePairCode(makeCode(GOOD));
+  assert.strictEqual(parsed.ok, true, parsed.message);
+  const next = applyPairCode(base, parsed.data);
+  assert.strictEqual(next.slots[0].accelerator, '');
+  // The new slot 2 still gets its default accelerator.
+  assert.strictEqual(next.slots[1].accelerator, 'Control+Alt+2');
+  assert.strictEqual(validateShortcutSet(next.slots, next.hotkeys).ok, true);
+});
+
+// 24. A pair code without dmUserId keeps the configured one.
+test('24. applyPairCode mantem dmUserId quando o codigo nao traz o campo', () => {
+  const base = normalizeConfig({
+    webhookUrl: WEBHOOK,
+    secret: 'old-secret',
+    dmUserId: '999999999999999999',
+    slots: [{ slot: 1, name: 'Velho', color: '#123456' }],
+  });
+  const { dmUserId, ...withoutDm } = GOOD;
+  const parsed = parsePairCode(makeCode(withoutDm));
+  assert.strictEqual(parsed.ok, true, parsed.message);
+  const next = applyPairCode(base, parsed.data);
+  assert.strictEqual(next.dmUserId, '999999999999999999');
+});
+
+// 25. Whitespace-only secret does not count as configured.
+test('25. normalizeConfig descarta secret so de espacos', () => {
+  assert.strictEqual(normalizeConfig({ secret: '   ' }).secret, '');
+  assert.strictEqual(normalizeConfig({ secret: '  abc  ' }).secret, 'abc');
+  assert.strictEqual(normalizeConfig({ secret: 42 }).secret, '');
+});
+
 if (failures.length > 0) {
   console.error(`\n${failures.length} falha(s) de ${passed + failures.length} asserções.`);
   process.exitCode = 1;

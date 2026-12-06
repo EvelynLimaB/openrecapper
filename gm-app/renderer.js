@@ -121,8 +121,13 @@ function reportInvalid(message) {
   els.status.className = 'error';
 }
 
-function resetDrafts() {
+/** Reset only the dm/npc/resend drafts: slot drafts are saved separately. */
+function resetHotkeyDrafts() {
   draftHotkeys = { ...((state && state.hotkeys) || {}) };
+}
+
+function resetDrafts() {
+  resetHotkeyDrafts();
   draftSlotAccelerators = new Map(
     ((state && state.slots) || []).map((slot) => [slot.slot, slot.accelerator || '']),
   );
@@ -855,14 +860,22 @@ function render() {
 // Actions
 // ---------------------------------------------------------------------------
 
-async function persist(draft, okMessage, syncShortcuts) {
+/**
+ * Persist a draft. `resetScope` decides which drafts are re-synced from the
+ * saved state: 'hotkeys' (Salvar Configuração / Salvar Atalhos), 'all'
+ * (Salvar atalhos do roster) or falsy (no reset — e.g. a HUD toggle).
+ * Resetting everything on a settings save used to throw away the GM's unsaved
+ * slot edits.
+ */
+async function persist(draft, okMessage, resetScope) {
   if (busy) return false;
   busy = true;
   try {
     const result = await api.saveConfig(draft);
     if (result && result.ok && result.state) {
       state = result.state;
-      if (syncShortcuts) resetDrafts();
+      if (resetScope === 'all') resetDrafts();
+      else if (resetScope === 'hotkeys') resetHotkeyDrafts();
       rosterSignature = '';
       render();
       setConfigMsg(okMessage || 'Salvo', 'ok');
@@ -902,7 +915,7 @@ async function saveSettings() {
 
   els.saveConfig.disabled = true;
   try {
-    await persist(draft, 'Configuração salva', true);
+    await persist(draft, 'Configuração salva', 'hotkeys');
   } finally {
     els.saveConfig.disabled = false;
   }
@@ -917,7 +930,7 @@ async function saveHotkeys() {
   }
   els.saveHotkeys.disabled = true;
   try {
-    await persist({ hotkeys: { ...draftHotkeys } }, 'Atalhos salvos', true);
+    await persist({ hotkeys: { ...draftHotkeys } }, 'Atalhos salvos', 'hotkeys');
   } finally {
     els.saveHotkeys.disabled = false;
   }
@@ -934,7 +947,7 @@ async function saveSlotShortcuts() {
   const slots = draftSlotList();
   els.saveSlots.disabled = true;
   try {
-    await persist({ slots }, 'Roster e atalhos salvos', true);
+    await persist({ slots }, 'Roster e atalhos salvos', 'all');
   } finally {
     els.saveSlots.disabled = false;
   }
@@ -1093,6 +1106,15 @@ function buildResendButton() {
 
 function wire() {
   buildResendButton();
+  // Best-effort: a renderer going away mid-capture must not leave the global
+  // shortcuts unregistered (main also has a 30 s watchdog for this).
+  window.addEventListener('beforeunload', () => {
+    try {
+      api.resumeHotkeys();
+    } catch {
+      // The bridge may already be gone during teardown.
+    }
+  });
   els.saveConfig.addEventListener('click', saveSettings);
   els.saveHotkeys.addEventListener('click', saveHotkeys);
   els.saveSlots.addEventListener('click', saveSlotShortcuts);

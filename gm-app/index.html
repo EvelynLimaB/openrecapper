@@ -44,6 +44,15 @@
         background: linear-gradient(180deg, #262830 0%, #1f2127 100%);
         -webkit-app-region: drag;
       }
+      /* The header is the drag handle: its controls must not be swallowed by
+         the drag region (the Reenviar button is inserted here at runtime). */
+      header button,
+      header input,
+      header select,
+      header textarea,
+      header a {
+        -webkit-app-region: no-drag;
+      }
       #lastLabel {
         font-size: 26px;
         font-weight: 650;
