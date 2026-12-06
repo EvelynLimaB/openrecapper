@@ -269,6 +269,12 @@
         color: var(--accent);
         box-shadow: 0 0 0 2px rgba(79, 156, 240, 0.18);
       }
+      /* A duplicate is accepted while editing; Salvar refuses the set. */
+      .shortcut.conflict > kbd {
+        border-color: var(--err);
+        color: var(--err);
+        box-shadow: 0 0 0 2px rgba(239, 107, 107, 0.16);
+      }
       .shortcut .capture-status {
         flex-basis: 100%;
         min-height: 0;
@@ -286,6 +292,11 @@
         border: 1px solid var(--line);
         border-radius: 4px;
         padding: 1px 4px;
+      }
+      .slot-main .move {
+        padding: 3px 6px;
+        font-size: 11px;
+        line-height: 1.1;
       }
       .swatch {
         width: 12px;
@@ -480,6 +491,11 @@
 
       <section class="panel">
         <h2>Roster</h2>
+        <p class="note">
+          Cada slot tem um personagem. <b>↑ ↓</b> trocam o personagem com o slot vizinho —
+          o atalho fica com o slot, não com o personagem. Nome, cor, ordem e atalhos só
+          valem em <b>Salvar atalhos</b>.
+        </p>
         <ul id="roster"></ul>
         <div class="row between" style="margin-top: 9px">
           <button id="addSlot" class="tiny" type="button">+ Adicionar slot</button>

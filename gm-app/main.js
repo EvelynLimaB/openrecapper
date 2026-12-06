@@ -50,14 +50,14 @@ const HOTKEY_LABELS = { dm: 'DM', npc: 'novo NPC', resend: 'reenviar' };
 
 /** Slot hotkey default: `Control+Alt+<slot>`. */
 function defaultAccelerator(slotNumber) {
-  return `Control+Alt+${slotNumber}`;
+  return Accelerator.slotAccelerator(slotNumber);
 }
 
 const DEFAULT_CONFIG = {
   webhookUrl: '',
   secret: '',
   dmUserId: '',
-  slots: [{ slot: 1, name: 'Kasane', color: '#3498DB', accelerator: defaultAccelerator(1) }],
+  slots: [{ slot: 1, name: 'Personagem 1', color: '#3498DB', accelerator: defaultAccelerator(1) }],
   activeSlot: 1,
   alwaysOnTop: true,
   hotkeys: { ...DEFAULT_HOTKEYS },
@@ -1552,6 +1552,8 @@ module.exports = {
   acceleratorKey,
   validateShortcutSet,
   defaultAccelerator,
+  swapSlots: Accelerator.swapSlots,
+  findFreeAccelerator: Accelerator.findFreeAccelerator,
   HUD_DEFAULT,
   HUD_POSITIONS,
   parsePairCode,

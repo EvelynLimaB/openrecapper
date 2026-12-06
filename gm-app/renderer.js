@@ -55,6 +55,7 @@ const els = {
   roster: document.getElementById('roster'),
   addSlot: document.getElementById('addSlot'),
   saveSlots: document.getElementById('saveSlots'),
+  rosterHint: document.getElementById('rosterHint'),
   resend: null,
   npcOverlay: document.getElementById('npcOverlay'),
   npcCard: document.getElementById('npcCard'),
@@ -71,11 +72,17 @@ let busy = false;
 /** In-memory drafts: nothing is persisted until Salvar. */
 let draftHotkeys = null;
 let draftSlotAccelerators = null;
+/** Draft name + colour per slot number: roster edits land here until Salvar. */
+let draftSlots = null;
 
 /** Active capture session, if any. */
 let capture = null;
 
 const hotkeyControls = new Map();
+/** Slot shortcut controls of the current roster render, keyed by slot number. */
+const slotControls = new Map();
+/** Every shortcut control, keyed by its id (`slot:1`, `hotkey:dm`, …). */
+const controlById = new Map();
 
 // ---------------------------------------------------------------------------
 // Small helpers
@@ -107,10 +114,20 @@ function slotLabel(slotNumber) {
   return `Ctrl+Alt+${slotNumber}`;
 }
 
+/** Show an error in both the config line and the header status. */
+function reportInvalid(message) {
+  setConfigMsg(message, 'error');
+  els.status.textContent = statusText('error', message);
+  els.status.className = 'error';
+}
+
 function resetDrafts() {
   draftHotkeys = { ...((state && state.hotkeys) || {}) };
   draftSlotAccelerators = new Map(
     ((state && state.slots) || []).map((slot) => [slot.slot, slot.accelerator || '']),
+  );
+  draftSlots = new Map(
+    ((state && state.slots) || []).map((slot) => [slot.slot, { name: slot.name, color: slot.color }]),
   );
 }
 
@@ -119,16 +136,43 @@ function reconcileDrafts() {
   if (!state) return;
   if (!draftHotkeys) draftHotkeys = { ...(state.hotkeys || {}) };
   if (!draftSlotAccelerators) draftSlotAccelerators = new Map();
+  if (!draftSlots) draftSlots = new Map();
 
   const valid = new Set(state.slots.map((slot) => slot.slot));
   for (const slotNumber of [...draftSlotAccelerators.keys()]) {
     if (!valid.has(slotNumber)) draftSlotAccelerators.delete(slotNumber);
   }
+  for (const slotNumber of [...draftSlots.keys()]) {
+    if (!valid.has(slotNumber)) draftSlots.delete(slotNumber);
+  }
   for (const slot of state.slots) {
     if (!draftSlotAccelerators.has(slot.slot)) {
       draftSlotAccelerators.set(slot.slot, slot.accelerator || '');
     }
+    if (!draftSlots.has(slot.slot)) {
+      draftSlots.set(slot.slot, { name: slot.name, color: slot.color });
+    }
   }
+}
+
+/** Name + colour currently shown for a slot (draft first, config second). */
+function slotMeta(slot) {
+  const meta = draftSlots && draftSlots.get(slot.slot);
+  if (meta) return meta;
+  return { name: slot.name, color: slot.color };
+}
+
+/** The whole roster as the drafts see it, ready to send to main. */
+function draftSlotList() {
+  return (state ? state.slots : []).map((slot) => {
+    const meta = slotMeta(slot);
+    return {
+      slot: slot.slot,
+      name: meta.name,
+      color: meta.color,
+      accelerator: (draftSlotAccelerators && draftSlotAccelerators.get(slot.slot)) || '',
+    };
+  });
 }
 
 /** Every shortcut in play, draft included. */
@@ -137,8 +181,8 @@ function shortcutEntries() {
   for (const slot of state ? state.slots : []) {
     entries.push({
       id: `slot:${slot.slot}`,
-      label: `slot ${slot.slot} (${slot.name})`,
-      value: draftSlotAccelerators.get(slot.slot) || '',
+      label: `slot ${slot.slot} (${slotMeta(slot).name})`,
+      value: (draftSlotAccelerators && draftSlotAccelerators.get(slot.slot)) || '',
     });
   }
   for (const name of HOTKEY_NAMES) {
@@ -181,6 +225,48 @@ function validateDrafts() {
     seen.set(key, entry.label);
   }
   return '';
+}
+
+/**
+ * Repaint every shortcut's duplicate marker from the current drafts. Duplicates
+ * are allowed while editing — capture accepts them — but they are flagged so
+ * the GM fixes the set before Salvar.
+ */
+function refreshConflicts() {
+  const controls = [...hotkeyControls.values(), ...slotControls.values()];
+  for (const control of controls) {
+    if (capture && capture.control === control) continue;
+    const duplicate = findDuplicate(control.id, control.value);
+    control.root.classList.toggle('conflict', Boolean(duplicate));
+    if (duplicate) {
+      control.status.textContent = `Duplicado com ${duplicate.label} — ajuste antes de salvar.`;
+      control.status.classList.add('error');
+    } else if (control.value && Accelerator.isNumpadAccelerator(control.value)) {
+      control.status.textContent = 'Teclado numérico: mantenha NumLock ligado.';
+      control.status.classList.remove('error');
+    } else {
+      control.status.textContent = '';
+      control.status.classList.remove('error');
+    }
+  }
+  updateRosterHint();
+}
+
+/** “● = slot ativo”, plus a warning while the roster differs from config. */
+function updateRosterHint() {
+  if (!els.rosterHint || !state) return;
+  const dirty = state.slots.some((slot) => {
+    const meta = slotMeta(slot);
+    const accelerator = (draftSlotAccelerators && draftSlotAccelerators.get(slot.slot)) || '';
+    return (
+      meta.name !== slot.name ||
+      meta.color !== slot.color ||
+      accelerator !== (slot.accelerator || '')
+    );
+  });
+  els.rosterHint.textContent = dirty
+    ? '● = slot ativo · alterações não salvas — clique em “Salvar atalhos”'
+    : '● = slot ativo';
 }
 
 // ---------------------------------------------------------------------------
@@ -237,6 +323,7 @@ async function beginCapture(control) {
     teardown();
     releaseHotkeys();
     control.paint();
+    refreshConflicts();
   }
 
   function commitCapture(value) {
@@ -247,6 +334,27 @@ async function beginCapture(control) {
     control.value = event.accelerator;
     if (typeof control.onCommit === 'function') control.onCommit(control.value);
     control.paint();
+    refreshConflicts();
+  }
+
+  /**
+   * Trade shortcuts with another slot when that is unambiguous: the other
+   * slot gets this capture's previous value. Only slots swap; dm/npc/resend
+   * keep the duplicate marker instead. The old value must not be shared with
+   * a third shortcut, or the trade could create a new duplicate.
+   */
+  function autoSwap(duplicate) {
+    if (!duplicate) return false;
+    if (!control.id.startsWith('slot:') || !duplicate.id.startsWith('slot:')) return false;
+    const previous = control.value;
+    if (!previous || !Accelerator.isValidAccelerator(previous)) return false;
+    if (findDuplicate(control.id, previous)) return false;
+    const other = controlById.get(duplicate.id);
+    if (!other) return false;
+    other.value = previous;
+    if (typeof other.onCommit === 'function') other.onCommit(previous);
+    other.paint();
+    return true;
   }
 
   function onKey(event) {
@@ -267,15 +375,11 @@ async function beginCapture(control) {
       return;
     }
 
+    // A combination may already belong to another shortcut. Accept it anyway:
+    // trading two shortcuts is impossible if capture refuses the other side,
+    // and the conflict marker plus Salvar are what keep the set valid.
     if (result.accelerator !== '') {
-      const duplicate = findDuplicate(control.id, result.accelerator);
-      if (duplicate) {
-        control.status.textContent = `Já usado em ${duplicate.label}. Escolha outra combinação.`;
-        control.status.classList.add('error');
-        control.kbd.textContent = 'Pressione a combinação…';
-        setConfigMsg(`Atalho ${control.label}: já usado em ${duplicate.label}`, 'error');
-        return; // keep capturing
-      }
+      autoSwap(findDuplicate(control.id, result.accelerator));
     }
 
     commitCapture(result.accelerator);
@@ -293,6 +397,7 @@ async function beginCapture(control) {
   capture = { control, machine, cancel: cancelCapture };
 
   control.root.classList.add('capturing');
+  control.root.classList.remove('conflict');
   control.kbd.classList.remove('empty');
   control.kbd.textContent = 'Pressione a combinação…';
   control.status.textContent = 'Capturando atalho… Esc cancela, Backspace desativa.';
@@ -377,6 +482,7 @@ function createShortcutControl({ id, label, value, onCommit }) {
   });
 
   control.setValue(value);
+  controlById.set(id, control);
   root.append(kbd, button, status);
   return control;
 }
@@ -479,6 +585,8 @@ function buildSlotRow(slot) {
   item.className = 'slot';
   if (slot.slot === state.activeSlot) item.classList.add('active');
 
+  const meta = slotMeta(slot);
+
   const key = document.createElement('span');
   key.className = 'key';
   key.textContent = String(slot.slot);
@@ -486,24 +594,25 @@ function buildSlotRow(slot) {
 
   const swatch = document.createElement('span');
   swatch.className = 'swatch';
-  swatch.style.background = slot.color;
-  swatch.title = slot.color;
+  swatch.style.background = meta.color;
+  swatch.title = meta.color;
 
   const name = document.createElement('input');
   name.type = 'text';
-  name.value = slot.name;
+  name.value = meta.name;
   name.maxLength = 80;
   name.spellcheck = false;
   name.setAttribute('aria-label', `Nome do slot ${slot.slot}`);
+  // Renaming is a draft too: it lands in config with “Salvar atalhos”.
   name.addEventListener('change', () => {
     const nextName = name.value.trim();
     if (!nextName) {
-      name.value = slot.name;
+      name.value = meta.name;
       setConfigMsg('O nome do slot não pode ficar vazio', 'error');
       return;
     }
-    const slots = state.slots.map((s) => (s.slot === slot.slot ? { ...s, name: nextName } : s));
-    persist({ slots }, 'Nome salvo');
+    draftSlots.set(slot.slot, { name: nextName, color: slotMeta(slot).color });
+    render();
   });
   name.addEventListener('keydown', (event) => {
     if (event.key === 'Enter') {
@@ -511,6 +620,28 @@ function buildSlotRow(slot) {
       name.blur();
     }
   });
+
+  // Reorder by character: name + colour move, the slot number stays.
+  const ordered = state.slots.map((s) => s.slot).sort((a, b) => a - b);
+  const position = ordered.indexOf(slot.slot);
+
+  const up = document.createElement('button');
+  up.type = 'button';
+  up.className = 'tiny move';
+  up.textContent = '↑';
+  up.title = 'Trocar personagem com o slot anterior';
+  up.setAttribute('aria-label', `Mover ${meta.name} para o slot anterior`);
+  up.disabled = position <= 0;
+  up.addEventListener('click', () => moveSlot(slot.slot, -1));
+
+  const down = document.createElement('button');
+  down.type = 'button';
+  down.className = 'tiny move';
+  down.textContent = '↓';
+  down.title = 'Trocar personagem com o próximo slot';
+  down.setAttribute('aria-label', `Mover ${meta.name} para o próximo slot`);
+  down.disabled = position < 0 || position >= ordered.length - 1;
+  down.addEventListener('click', () => moveSlot(slot.slot, 1));
 
   const activate = document.createElement('button');
   activate.type = 'button';
@@ -537,13 +668,20 @@ function buildSlotRow(slot) {
       setConfigMsg('Mantenha ao menos um slot', 'error');
       return;
     }
-    const slots = state.slots.filter((s) => s.slot !== slot.slot);
+    const slots = draftSlotList()
+      .filter((entry) => entry.slot !== slot.slot)
+      .map(({ slot: number, name: value, color, accelerator }) => ({
+        slot: number,
+        name: value,
+        color,
+        accelerator,
+      }));
     persist({ slots }, 'Slot removido');
   });
 
   const main = document.createElement('div');
   main.className = 'slot-main';
-  main.append(key, swatch, name, activate, remove);
+  main.append(key, swatch, name, up, down, activate, remove);
 
   const shortcut = document.createElement('div');
   shortcut.className = 'slot-shortcut';
@@ -552,11 +690,12 @@ function buildSlotRow(slot) {
   const control = createShortcutControl({
     id: `slot:${slot.slot}`,
     label: `do slot ${slot.slot}`,
-    value: draftSlotAccelerators.get(slot.slot) || '',
+    value: (draftSlotAccelerators && draftSlotAccelerators.get(slot.slot)) || '',
     onCommit: (value) => {
       draftSlotAccelerators.set(slot.slot, value);
     },
   });
+  slotControls.set(slot.slot, control);
   shortcut.append(shortcutLabel, control.root);
   item.append(main, shortcut);
   return item;
@@ -567,10 +706,12 @@ function renderRoster(force) {
     slots: state.slots,
     active: state.activeSlot,
     accelerators: [...draftSlotAccelerators.entries()],
+    meta: draftSlots ? [...draftSlots.entries()] : [],
   });
   if (!force && signature === rosterSignature) return;
   rosterSignature = signature;
 
+  slotControls.clear();
   els.roster.textContent = '';
   if (!state.slots || state.slots.length === 0) {
     const empty = document.createElement('li');
@@ -591,6 +732,7 @@ function render() {
   renderStatus();
   renderConfig();
   renderRoster(false);
+  refreshConflicts();
 }
 
 // ---------------------------------------------------------------------------
@@ -610,10 +752,10 @@ async function persist(draft, okMessage, syncShortcuts) {
       setConfigMsg(okMessage || 'Salvo', 'ok');
       return true;
     }
-    setConfigMsg((result && result.message) || 'Não foi possível salvar', 'error');
+    reportInvalid((result && result.message) || 'Não foi possível salvar');
     return false;
   } catch (err) {
-    setConfigMsg(`Erro ao salvar: ${err.message}`, 'error');
+    reportInvalid(`Erro ao salvar: ${err.message}`);
     return false;
   } finally {
     busy = false;
@@ -630,7 +772,7 @@ async function saveSettings() {
   reconcileDrafts();
   const invalid = validateDrafts();
   if (invalid) {
-    setConfigMsg(invalid, 'error');
+    reportInvalid(invalid);
     return;
   }
 
@@ -654,7 +796,7 @@ async function saveHotkeys() {
   reconcileDrafts();
   const invalid = validateDrafts();
   if (invalid) {
-    setConfigMsg(invalid, 'error');
+    reportInvalid(invalid);
     return;
   }
   els.saveHotkeys.disabled = true;
@@ -669,16 +811,14 @@ async function saveSlotShortcuts() {
   reconcileDrafts();
   const invalid = validateDrafts();
   if (invalid) {
-    setConfigMsg(invalid, 'error');
+    reportInvalid(invalid);
     return;
   }
-  const slots = state.slots.map((slot) => ({
-    ...slot,
-    accelerator: draftSlotAccelerators.get(slot.slot) || '',
-  }));
+  // Names, colours, order and accelerators are all saved together.
+  const slots = draftSlotList();
   els.saveSlots.disabled = true;
   try {
-    await persist({ slots }, 'Atalhos do roster salvos', true);
+    await persist({ slots }, 'Roster e atalhos salvos', true);
   } finally {
     els.saveSlots.disabled = false;
   }
@@ -724,6 +864,22 @@ function nextFreeSlot(used) {
   return 0;
 }
 
+/**
+ * Swap a character with its neighbour (by slot number). Still a draft: the
+ * roster only changes in config on “Salvar atalhos”.
+ */
+function moveSlot(slotNumber, direction) {
+  const ordered = state.slots.map((slot) => slot.slot).sort((a, b) => a - b);
+  const index = ordered.indexOf(slotNumber);
+  const target = ordered[index + direction];
+  if (index < 0 || target == null) return;
+  const swapped = Accelerator.swapSlots(draftSlotList(), slotNumber, target);
+  for (const entry of swapped) {
+    draftSlots.set(entry.slot, { name: entry.name, color: entry.color });
+  }
+  render();
+}
+
 function addSlot() {
   const used = new Set(state.slots.map((s) => s.slot));
   const slotNumber = nextFreeSlot(used);
@@ -731,12 +887,16 @@ function addSlot() {
     setConfigMsg('Máximo de 9 slots', 'error');
     return;
   }
+  const roster = draftSlotList();
   const slots = [
-    ...state.slots,
+    ...roster,
     {
       slot: slotNumber,
-      name: `Novo ${slotNumber}`,
+      name: `Personagem ${slotNumber}`,
       color: PALETTE[(slotNumber - 1) % PALETTE.length],
+      // The slot's own number may already be taken (after a removal) or its
+      // neighbour's shortcut may have been moved: pick a free one.
+      accelerator: Accelerator.findFreeAccelerator(roster, draftHotkeys, slotNumber),
     },
   ].sort((a, b) => a.slot - b.slot);
   persist({ slots }, 'Slot adicionado');

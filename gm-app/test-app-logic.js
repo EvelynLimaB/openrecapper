@@ -16,6 +16,8 @@ const {
   normalizeConfig,
   normalizeAccelerator,
   validateShortcutSet,
+  swapSlots,
+  findFreeAccelerator,
 } = require('./main.js');
 
 let passed = 0;
@@ -363,6 +365,95 @@ test('15. begin duas vezes não duplica estado', () => {
     accelerator: 'Control+Alt+7',
   });
   assert.deepStrictEqual(capture.finish('Control+Alt+8'), { action: 'keep' });
+});
+
+console.log('\nroster: troca de atalhos e reordenação');
+
+// 16. Exchanging two shortcuts yields a valid set (no self-deadlock).
+test('16. conjunto com atalhos trocados é válido', () => {
+  const swapped = validateShortcutSet(
+    [
+      { slot: 1, name: 'Kaede', accelerator: 'Control+Alt+2' },
+      { slot: 2, name: 'Aoi', accelerator: 'Control+Alt+1' },
+    ],
+    DEFAULT_HOTKEYS,
+  );
+  assert.strictEqual(swapped.ok, true, swapped.message);
+});
+
+// 17. Two shortcuts on the same accelerator are still refused.
+test('17. duplicata real é reprovada', () => {
+  const duplicated = validateShortcutSet(
+    [
+      { slot: 1, name: 'Kaede', accelerator: 'Control+Alt+1' },
+      { slot: 2, name: 'Aoi', accelerator: 'Control+Alt+1' },
+    ],
+    DEFAULT_HOTKEYS,
+  );
+  assert.strictEqual(duplicated.ok, false);
+  assert.match(duplicated.message, /duplicado/i);
+});
+
+// 18. swapSlots moves name/colour and keeps slot + accelerator in place.
+test('18. swapSlots troca nome/cor e mantém slot/atalho', () => {
+  const slots = [
+    { slot: 1, name: 'Kaede', color: '#111111', accelerator: 'Control+Alt+1' },
+    { slot: 2, name: 'Aoi', color: '#222222', accelerator: 'Control+Alt+2' },
+  ];
+  const swapped = swapSlots(slots, 1, 2);
+  assert.deepStrictEqual(swapped, [
+    { slot: 1, name: 'Aoi', color: '#222222', accelerator: 'Control+Alt+1' },
+    { slot: 2, name: 'Kaede', color: '#111111', accelerator: 'Control+Alt+2' },
+  ]);
+  // Pure: the input array is untouched.
+  assert.strictEqual(slots[0].name, 'Kaede');
+  assert.strictEqual(slots[1].name, 'Aoi');
+});
+
+// 19. Unknown or equal slots leave the roster untouched (but still a copy).
+test('19. swapSlots em índices inválidos não altera nada', () => {
+  const slots = [
+    { slot: 1, name: 'Kaede', color: '#111111', accelerator: 'Control+Alt+1' },
+    { slot: 2, name: 'Aoi', color: '#222222', accelerator: 'Control+Alt+2' },
+  ];
+  const expected = slots.map((slot) => ({ ...slot }));
+  assert.deepStrictEqual(swapSlots(slots, 1, 9), expected);
+  assert.deepStrictEqual(swapSlots(slots, 7, 8), expected);
+  assert.deepStrictEqual(swapSlots(slots, 1, 1), expected);
+
+  const copy = swapSlots(slots, 1, 9);
+  assert.notStrictEqual(copy, slots, 'retorna uma cópia, não o mesmo array');
+});
+
+// 20. preferred number taken -> the next free number, here Control+Alt+2.
+test('20. findFreeAccelerator evita o número ocupado', () => {
+  const slots = [{ slot: 1, name: 'Kaede', color: '#111111', accelerator: 'Control+Alt+1' }];
+  assert.strictEqual(findFreeAccelerator(slots, DEFAULT_HOTKEYS, 1), 'Control+Alt+2');
+});
+
+// 21. 1..9 all taken -> '' (shortcut disabled).
+test('21. findFreeAccelerator desativa quando 1..9 estão ocupados', () => {
+  const slots = [];
+  for (let n = 1; n <= 9; n += 1) {
+    slots.push({ slot: n, name: `P${n}`, color: '#111111', accelerator: `Control+Alt+${n}` });
+  }
+  assert.strictEqual(findFreeAccelerator(slots, DEFAULT_HOTKEYS, 4), '');
+});
+
+// 22. Control+Alt+0 is the DM hotkey and is never offered.
+test('22. findFreeAccelerator nunca devolve Control+Alt+0', () => {
+  assert.strictEqual(findFreeAccelerator([], DEFAULT_HOTKEYS, 0), 'Control+Alt+1');
+  const slots = [];
+  for (let n = 1; n <= 9; n += 1) {
+    slots.push({ slot: n, name: `P${n}`, color: '#111111', accelerator: `Control+Alt+${n}` });
+  }
+  assert.strictEqual(findFreeAccelerator(slots, DEFAULT_HOTKEYS, 0), '');
+  for (const preferred of [1, 5, 9]) {
+    assert.notStrictEqual(
+      findFreeAccelerator([], DEFAULT_HOTKEYS, preferred),
+      'Control+Alt+0',
+    );
+  }
 });
 
 if (failures.length > 0) {

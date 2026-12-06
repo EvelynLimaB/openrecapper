@@ -307,6 +307,76 @@
   }
 
   /**
+   * Canonical accelerator the GM app uses for numbered roster slots.
+   * @param {number} slotNumber
+   */
+  function slotAccelerator(slotNumber) {
+    return `Control+Alt+${slotNumber}`;
+  }
+
+  /** Case-insensitive comparison key for a written accelerator. */
+  function shortcutKey(value) {
+    return normalizeAccelerator(value).toLowerCase();
+  }
+
+  /**
+   * Copy `slots` with the character at `slotA` exchanged with the character at
+   * `slotB`. Only `name` and `color` move: the slot number and its accelerator
+   * stay with the position, so each character adopts the shortcut of the slot
+   * it lands on. Unknown or equal slots return an unchanged copy.
+   *
+   * @param {Array<{slot:number,name:string,color:string,accelerator?:string}>} slots
+   * @param {number} slotA
+   * @param {number} slotB
+   */
+  function swapSlots(slots, slotA, slotB) {
+    const copy = Array.isArray(slots) ? slots.map((slot) => ({ ...slot })) : [];
+    const first = copy.find((slot) => slot.slot === Number(slotA));
+    const second = copy.find((slot) => slot.slot === Number(slotB));
+    if (!first || !second || first === second) return copy;
+    const name = first.name;
+    const color = first.color;
+    first.name = second.name;
+    first.color = second.color;
+    second.name = name;
+    second.color = color;
+    return copy;
+  }
+
+  /**
+   * First free `Control+Alt+<n>` for a new slot: `preferredSlot` when that is
+   * free, otherwise the first free number in 1..9. Returns `''` (shortcut
+   * disabled) when every number is taken. `Control+Alt+0` is never returned:
+   * it belongs to the DM hotkey.
+   *
+   * @param {Array<{accelerator?:string}>} slots
+   * @param {object} hotkeys
+   * @param {number} preferredSlot
+   */
+  function findFreeAccelerator(slots, hotkeys, preferredSlot) {
+    const used = new Set();
+    for (const slot of Array.isArray(slots) ? slots : []) {
+      if (slot && slot.accelerator) used.add(shortcutKey(slot.accelerator));
+    }
+    const named = hotkeys && typeof hotkeys === 'object' ? Object.values(hotkeys) : [];
+    for (const value of named) {
+      if (typeof value === 'string' && value) used.add(shortcutKey(value));
+    }
+
+    const preferred = Number(preferredSlot);
+    const order = [];
+    if (Number.isInteger(preferred) && preferred >= 1 && preferred <= 9) order.push(preferred);
+    for (let n = 1; n <= 9; n += 1) {
+      if (!order.includes(n)) order.push(n);
+    }
+    for (const n of order) {
+      const candidate = slotAccelerator(n);
+      if (!used.has(shortcutKey(candidate))) return candidate;
+    }
+    return '';
+  }
+
+  /**
    * Capture state machine for the renderer's "Alterar" control. Pure: no
    * Electron, no DOM. The caller feeds keyboard events and acts on the
    * returned `{ action: 'keep' | 'commit' | 'cancel', accelerator? }` events.
@@ -361,6 +431,9 @@
     isFunctionKey,
     isNumpadKey,
     isNumpadAccelerator,
+    slotAccelerator,
+    swapSlots,
+    findFreeAccelerator,
     MODIFIER_ORDER,
   };
 });
