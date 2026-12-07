@@ -104,6 +104,10 @@ export const Config = {
   // Defaults to ./data/player-characters.json. This is a preference (picked
   // from the live panel); the per-session pick still wins while recording.
   PLAYER_CHARACTERS_FILE: process.env.PLAYER_CHARACTERS_FILE || '',
+  // Optional override for where characters created at runtime (control bridge
+  // `add`/`create`) are persisted. Defaults to ./data/characters.json.
+  // Global to the process, not per guild: one bot instance, one campaign.
+  CHARACTERS_FILE: process.env.CHARACTERS_FILE || '',
   // GitHub issue filing via the /openrecapper-issue command (optional). The
   // command self-disables when token/owner/repo are unset. Use a fine-grained
   // PAT scoped to "Issues: Read & Write" on the single target repo.

@@ -2,16 +2,23 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 
-// Isolated persistence file: the panel tests must never write ./data.
+// Isolated persistence files: the panel tests must never write ./data.
 const playerCharactersFile = path.join(
   os.tmpdir(),
   `ocr-player-characters-test-${process.pid}.json`,
 );
 process.env.PLAYER_CHARACTERS_FILE = playerCharactersFile;
 
+const charactersFile = path.join(
+  os.tmpdir(),
+  `ocr-characters-test-${process.pid}.json`,
+);
+process.env.CHARACTERS_FILE = charactersFile;
+
 process.on('exit', () => {
   try {
     fs.rmSync(playerCharactersFile, { force: true });
+    fs.rmSync(charactersFile, { force: true });
   } catch {
     // Best-effort temp cleanup.
   }
@@ -23,6 +30,9 @@ process.env.CHARACTER_DEFINITIONS =
 
 const { CharacterModeService } =
   require('../src/services/character-mode-service');
+const { listStoredCharacters } = require(
+  '../src/services/character-store',
+);
 
 const guildId = 'guild-test';
 const voiceChannelId = 'voice-test';
@@ -414,6 +424,101 @@ if (
   cleared.color !== '#95A5A6'
 ) {
   throw new Error('Session assignment was not cleared.');
+}
+
+// Persisted runtime characters: included in getCharacters, stored colour wins
+// on a name collision without duplicating, and clearSession does not drop them.
+const yumi = CharacterModeService.registerDynamicCharacter(
+  'Yumi',
+  '#123456',
+);
+
+if (
+  !yumi ||
+  yumi.name !== 'Yumi' ||
+  yumi.color !== '#123456'
+) {
+  throw new Error('registerDynamicCharacter did not return the stored character.');
+}
+
+if (
+  !CharacterModeService.getCharacters().some(
+    (character) => character.name === 'Yumi',
+  )
+) {
+  throw new Error('getCharacters did not include a persisted runtime character.');
+}
+
+if (
+  !listStoredCharacters().some(
+    (character) => character.name === 'Yumi',
+  )
+) {
+  throw new Error('registerDynamicCharacter did not write to the store.');
+}
+
+// Name collision with an env definition: the stored colour wins, the entry is
+// not duplicated, and it keeps the env position (Kasane is first).
+const kasaneOverride =
+  CharacterModeService.registerDynamicCharacter('Kasane', '#123456');
+
+if (!kasaneOverride || kasaneOverride.color !== '#123456') {
+  throw new Error('Stored colour override was not applied.');
+}
+
+const withCollision = CharacterModeService.getCharacters();
+const kasaneEntries = withCollision.filter(
+  (character) =>
+    character.name.toLocaleLowerCase() === 'kasane',
+);
+
+if (kasaneEntries.length !== 1) {
+  throw new Error(
+    `Name collision duplicated the character (${kasaneEntries.length} entries).`,
+  );
+}
+
+if (
+  withCollision[0].name !== 'Kasane' ||
+  withCollision[0].color !== '#123456'
+) {
+  throw new Error(
+    'Collision must use the stored colour and keep the env position.',
+  );
+}
+
+if (CharacterModeService.getCharacter('Kasane')?.color !== '#123456') {
+  throw new Error('getCharacter did not resolve the stored colour override.');
+}
+
+CharacterModeService.clearSession(guildId, voiceChannelId);
+
+if (!CharacterModeService.getCharacter('Yumi')) {
+  throw new Error('clearSession dropped a persisted runtime character.');
+}
+
+if (!CharacterModeService.removeDynamicCharacter('yumi')) {
+  throw new Error('removeDynamicCharacter did not remove a stored character.');
+}
+
+if (CharacterModeService.getCharacter('Yumi') !== null) {
+  throw new Error('Removed character still resolves.');
+}
+
+if (!CharacterModeService.removeDynamicCharacter('Kasane')) {
+  throw new Error('removeDynamicCharacter did not remove the stored override.');
+}
+
+const restoredKasane = CharacterModeService.getCharacters().find(
+  (character) => character.name.toLocaleLowerCase() === 'kasane',
+);
+
+if (!restoredKasane || restoredKasane.color !== '#E74C3C') {
+  throw new Error('Removing the override did not restore the env colour.');
+}
+
+if (CharacterModeService.removeDynamicCharacter('Kasane')) {
+  throw new Error('removeDynamicCharacter must not remove an env-only character.');
 }
 
 console.log(

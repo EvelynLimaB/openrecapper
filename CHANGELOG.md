@@ -5,6 +5,33 @@ All notable changes to OpenRecapper are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-12-06
+
+Personagens criados no app (bridge `add` / `create`) deixam de viver só na
+memória do processo e passam a sobreviver a reinícios.
+
+### Added
+- **Personagens criados no app persistem em `data/characters.json`** —
+  `character-store` grava o registro com escrita atômica (tmp + rename) e lock
+  de mutação no padrão de `dm-store`; `CHARACTERS_FILE` sobrescreve o caminho.
+  O registro é **global ao processo, não por guild** (um bot, uma campanha):
+  personagens criados numa guild aparecem nas demais servidas pelo mesmo
+  processo — limitação conhecida.
+- **Comando `remove` na ponte de controle** — payload assinado
+  `{ v:1, cmd:'remove', name, at, id }` apaga do store um personagem criado em
+  runtime. Responde `true` quando removeu e `false` quando o nome não existe ou
+  só está em `CHARACTER_DEFINITIONS` (o env nunca é apagado do disco); validação
+  e dedupe por `id` iguais às dos outros comandos. Não muda o modo atual da DM:
+  o rótulo em uso continua até a próxima troca.
+
+### Changed
+- **`CharacterModeService` sem `Map` em memória** — `registerDynamicCharacter`
+  grava no store e `removeDynamicCharacter` remove de lá; `clearSession` não
+  apaga mais nada do registro persistido. `getCharacters()` devolve o env mais o
+  store e, em colisão de nome, usa a cor gravada (mais recente) mantendo a
+  posição/nome do env e sem duplicar entradas; `getCharacter()` aplica a mesma
+  precedência de cor.
+
 ## [1.3.0] - 2026-12-06
 
 Primeira versão instalável por quem não tem suporte técnico: o bot provisiona o

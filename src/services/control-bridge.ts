@@ -25,8 +25,9 @@ import { getControlChannelIds } from './control-channel-store';
  *
  *   ocr:<b64url(json)>.<b64url(hmac_sha256(b64url(json), CONTROL_SECRET))>
  *
- *   json = { "v": 1, "cmd": "as" | "add" | "create", "name": string,
- *            "at": number, "id": string, "color"?: "#RRGGBB" }
+ *   json = { "v": 1, "cmd": "as" | "add" | "create" | "remove",
+ *            "name": string, "at": number, "id": string,
+ *            "color"?: "#RRGGBB" }
  *
  * `create` registers a dynamic character and switches to it in one pass, with
  * the same `at`: the app no longer needs `add` followed by `as` (two webhook
@@ -55,7 +56,7 @@ const DM_ALIASES = new Set(['dm', 'narrador', 'narrator']);
 
 export interface ControlCommandPayload {
   v: 1;
-  cmd: 'as' | 'add' | 'create';
+  cmd: 'as' | 'add' | 'create' | 'remove';
   name: string;
   at: number;
   id: string;
@@ -104,6 +105,12 @@ export interface ControlBridgeDeps {
     name: string,
     color?: string,
   ): CharacterDefinition | null;
+  /**
+   * Remove a runtime character from the persistent store. Returns false for an
+   * unknown name or a name that only exists in CHARACTER_DEFINITIONS (env
+   * characters are configuration and cannot be removed at runtime).
+   */
+  removeDynamicCharacter(name: string): boolean;
 }
 
 export type ControlBridgeLogger = (message: string) => void;
@@ -236,7 +243,12 @@ export function parseCommand(value: unknown): ControlCommandPayload | null {
     return null;
   }
 
-  if (cmd !== 'as' && cmd !== 'add' && cmd !== 'create') {
+  if (
+    cmd !== 'as' &&
+    cmd !== 'add' &&
+    cmd !== 'create' &&
+    cmd !== 'remove'
+  ) {
     return null;
   }
 
@@ -393,6 +405,8 @@ export function createControlBridgeHandler(
     getCharacter: (name) => CharacterModeService.getCharacter(name),
     registerDynamicCharacter: (name, color) =>
       CharacterModeService.registerDynamicCharacter(name, color),
+    removeDynamicCharacter: (name) =>
+      CharacterModeService.removeDynamicCharacter(name),
     ...options.deps,
   };
 
@@ -473,7 +487,35 @@ export function createControlBridgeHandler(
       }
 
       log(
-        `registered character "${character.name}" (${character.color}); phase 1 keeps it in memory until the process restarts`,
+        `registered character "${character.name}" (${character.color}); persisted in data/characters.json`,
+      );
+      return true;
+    }
+
+    // `remove` deletes a runtime-created character from the persistent store.
+    // Deliberately handled before DM resolution: removing a character is a
+    // registry operation, not a speaker switch, so it does not need a DM.
+    // It never touches the live label: if the removed character is the one the
+    // DM is using, the current label stays until the next switch.
+    if (payload.cmd === 'remove') {
+      if (DM_ALIASES.has(payload.name.trim().toLocaleLowerCase())) {
+        log(
+          `remove ignored: "${payload.name}" is a reserved mode, not a character`,
+        );
+        return false;
+      }
+
+      if (!deps.removeDynamicCharacter(payload.name)) {
+        log(
+          `remove ignored: "${payload.name}" is not a stored runtime character ` +
+            '(unknown name, or defined in CHARACTER_DEFINITIONS and therefore not removable)',
+        );
+        return false;
+      }
+
+      log(
+        `applied ${payload.id}: removed runtime character "${payload.name}" ` +
+          '(the current DM label is unchanged until the next switch)',
       );
       return true;
     }

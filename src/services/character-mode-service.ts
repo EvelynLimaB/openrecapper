@@ -10,6 +10,11 @@ import {
   getPersistedPlayerCharacter,
   setPersistedPlayerCharacter,
 } from './player-character-store';
+import {
+  addStoredCharacter,
+  listStoredCharacters,
+  removeStoredCharacter,
+} from './character-store';
 
 export type SpeakerMode =
   | 'dm'
@@ -143,17 +148,6 @@ export class CharacterModeService {
   private static timelines = new Map<string, CharacterTimelineEntry[]>();
 
   /**
-   * Characters registered at runtime by the control bridge's `add` command,
-   * keyed by lower-cased name so lookups stay case-insensitive.
-   *
-   * Phase 1 keeps them in process memory only: they live as long as the bot
-   * process, and `clearSession` deliberately does NOT drop them, so an impromptu
-   * NPC added once survives later recordings. Persisting them (disk store, panel
-   * buttons) is a later phase.
-   */
-  private static dynamicCharacters = new Map<string, CharacterDefinition>();
-
-  /**
    * DM resolution is per-guild: a guild's `/dm set` value wins, otherwise the
    * global CHARACTER_DM_USER_IDS env list is used as the fallback.
    *
@@ -195,26 +189,40 @@ export class CharacterModeService {
   }
 
   /**
-   * Configured characters plus runtime-registered ones, de-duplicated by
-   * lower-cased name. A dynamic character shadows a configured one with the same
-   * name (dynamic lookups take precedence in `getCharacter` too), and keeps the
-   * configured entry's position so panel ordering stays stable.
+   * Configured characters plus persisted runtime ones, de-duplicated by
+   * lower-cased name.
+   *
+   * A stored character with the same name as a configured one shadows its
+   * COLOUR (the most recent explicit action by the GM), while the configured
+   * entry keeps its position and display name so panel ordering and labels stay
+   * stable. Stored characters absent from the env are appended.
    */
   static getCharacters(): CharacterDefinition[] {
     const characters: CharacterDefinition[] = [];
     const seen = new Set<string>();
+    const storedByKey = new Map<string, CharacterDefinition>();
+
+    for (const stored of listStoredCharacters()) {
+      storedByKey.set(normalizeCharacterKey(stored.name), {
+        name: stored.name,
+        color: stored.color,
+      });
+    }
 
     for (const configured of Config.CHARACTER_DEFINITIONS) {
       const key = normalizeCharacterKey(configured.name);
-      const dynamic = this.dynamicCharacters.get(key);
+      const stored = storedByKey.get(key);
 
-      characters.push({ ...(dynamic ?? configured) });
+      characters.push({
+        name: configured.name,
+        color: stored?.color ?? configured.color,
+      });
       seen.add(key);
     }
 
-    for (const [key, character] of this.dynamicCharacters) {
+    for (const [key, stored] of storedByKey) {
       if (!seen.has(key)) {
-        characters.push({ ...character });
+        characters.push({ ...stored });
       }
     }
 
@@ -229,36 +237,45 @@ export class CharacterModeService {
   }
 
   /**
-   * Case-insensitive lookup. Runtime-registered characters win over the
-   * configured list; the public signature is unchanged so every existing caller
-   * keeps working.
+   * Case-insensitive lookup. The env list and the persisted runtime store are
+   * both consulted; a stored entry with the same name supplies the colour (same
+   * rule as `getCharacters`), while the configured display name is kept.
+   *
+   * The public signature is unchanged so every existing caller keeps working.
    */
   static getCharacter(name: string): CharacterDefinition | null {
     const normalized = normalizeCharacterKey(name);
-    const dynamic = this.dynamicCharacters.get(normalized);
+    const configured = Config.CHARACTER_DEFINITIONS.find(
+      (character) =>
+        normalizeCharacterKey(character.name) === normalized,
+    );
+    const stored = listStoredCharacters().find(
+      (character) =>
+        normalizeCharacterKey(character.name) === normalized,
+    );
 
-    if (dynamic) {
-      return { ...dynamic };
+    if (configured) {
+      return {
+        name: configured.name,
+        color: stored?.color ?? configured.color,
+      };
     }
 
-    return (
-      Config.CHARACTER_DEFINITIONS.find(
-        (character) =>
-          normalizeCharacterKey(character.name) === normalized,
-      ) ?? null
-    );
+    return stored ? { name: stored.name, color: stored.color } : null;
   }
 
   /**
    * Register (or update) a runtime character, used by the control bridge.
    *
    * - name: trimmed, 1..40 characters, no control characters.
-   * - color: `#RRGGBB` (the `#` is optional); anything else falls back to a
-   *   deterministic palette colour.
+   * - color: `#RRGGBB` (the `#` is optional); anything else falls back to the
+   *   current stored colour, then the env colour, then a deterministic palette
+   *   colour.
    * - idempotent: the same name updates the colour instead of duplicating.
    *
-   * Returns the stored character, or null when the name is invalid. Names that
-   * already exist in the config are allowed and take precedence from then on.
+   * The character is written to `data/characters.json` (via `character-store`),
+   * so it survives restarts and is NOT dropped by `clearSession`. Returns the
+   * stored character, or null when the name is invalid.
    */
   static registerDynamicCharacter(
     name: string,
@@ -275,27 +292,41 @@ export class CharacterModeService {
     }
 
     const key = normalizeCharacterKey(trimmed);
-    const existing = this.dynamicCharacters.get(key);
+    const stored = listStoredCharacters().find(
+      (character) => normalizeCharacterKey(character.name) === key,
+    );
+    const configured = Config.CHARACTER_DEFINITIONS.find(
+      (character) => normalizeCharacterKey(character.name) === key,
+    );
     const resolvedColor =
       normalizeHexColor(color) ??
-      existing?.color ??
+      stored?.color ??
+      configured?.color ??
       defaultDynamicColor(key);
 
-    const character: CharacterDefinition = {
-      name: trimmed,
-      color: resolvedColor,
-    };
+    const persisted = addStoredCharacter(trimmed, resolvedColor);
 
-    this.dynamicCharacters.set(key, character);
-
-    return { ...character };
+    return { name: persisted.name, color: persisted.color };
   }
 
-  /** Runtime characters currently registered (a copy; safe to mutate). */
+  /**
+   * Remove a runtime character from the persistent store.
+   *
+   * Returns false when the name is unknown OR only exists in
+   * CHARACTER_DEFINITIONS: env-defined characters are configuration and are
+   * never deleted from disk. Persisted characters are not session state, so
+   * this is the only way to drop one.
+   */
+  static removeDynamicCharacter(name: string): boolean {
+    return removeStoredCharacter(name);
+  }
+
+  /** Runtime characters currently stored (a copy; safe to mutate). */
   static getDynamicCharacters(): CharacterDefinition[] {
-    return Array.from(this.dynamicCharacters.values()).map(
-      (character) => ({ ...character }),
-    );
+    return listStoredCharacters().map((character) => ({
+      name: character.name,
+      color: character.color,
+    }));
   }
 
   /**

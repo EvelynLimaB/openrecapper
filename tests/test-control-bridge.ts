@@ -8,16 +8,43 @@
  * Run: npx tsx tests/test-control-bridge.ts
  */
 
-import {
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import type {
   ControlBridgeDeps,
   ControlCommandPayload,
   ControlMessageLike,
+} from '../src/services/control-bridge';
+
+// Isolated persistence file: `create`/`remove` now write ./data/characters.json
+// in production, so the tests must never touch the real file. Set before the
+// modules (and Config) load.
+const characterDir = fs.mkdtempSync(
+  path.join(os.tmpdir(), 'ocr-control-bridge-'),
+);
+process.env.CHARACTERS_FILE = path.join(characterDir, 'characters.json');
+
+process.on('exit', () => {
+  try {
+    fs.rmSync(characterDir, { recursive: true, force: true });
+  } catch {
+    // Best-effort temp cleanup.
+  }
+});
+
+const {
   createControlBridgeHandler,
   decodeCommand,
   encodeCommand,
   parseCommand,
-} from '../src/services/control-bridge';
-import { CharacterModeService } from '../src/services/character-mode-service';
+} = require('../src/services/control-bridge');
+const { CharacterModeService } = require(
+  '../src/services/character-mode-service',
+);
+const { listStoredCharacters } = require(
+  '../src/services/character-store',
+);
 
 const SECRET = 'test-control-secret-0123456789abcdef';
 const CHANNEL_ID = '111111111111111111';
@@ -495,6 +522,13 @@ async function run(): Promise<void> {
       '`create Mireille` registers the dynamic character with its colour',
     );
     check(
+      listStoredCharacters().some(
+        (character: { name: string; color: string }) =>
+          character.name === 'Mireille' && character.color === '#112233',
+      ),
+      '`create` persists the character in data/characters.json',
+    );
+    check(
       calls.length === 1 &&
         calls[0]?.mode === 'character' &&
         calls[0]?.characterName === 'Mireille' &&
@@ -543,6 +577,104 @@ async function run(): Promise<void> {
       CharacterModeService.getCharacter('Ghostie') === null,
       '`create` without an active session does not pollute the registry',
     );
+  }
+
+  // 18. `remove` deletes a stored runtime character without switching mode.
+  {
+    const { handler, calls } = makeContext();
+
+    await handler(
+      makeMessage(
+        encodeCommand(
+          command({
+            cmd: 'create',
+            name: 'Temporary',
+            color: '#010203',
+          }),
+          SECRET,
+        ),
+      ).message,
+    );
+
+    const callsAfterCreate = calls.length;
+
+    await handler(
+      makeMessage(
+        encodeCommand(
+          command({ cmd: 'remove', name: 'temporary' }),
+          SECRET,
+        ),
+      ).message,
+    );
+
+    check(
+      CharacterModeService.getCharacter('Temporary') === null,
+      '`remove` drops the runtime character from the registry (case-insensitive)',
+    );
+    check(
+      !listStoredCharacters().some(
+        (character: { name: string }) =>
+          character.name === 'Temporary',
+      ),
+      '`remove` deletes the character from the persistent store',
+    );
+    check(
+      calls.length === callsAfterCreate,
+      '`remove` does not change the DM mode on its own',
+    );
+  }
+
+  // 19. `remove` refuses a name that only exists in CHARACTER_DEFINITIONS.
+  {
+    const { handler, calls } = makeContext();
+    const callsBefore = calls.length;
+
+    await handler(
+      makeMessage(
+        encodeCommand(
+          command({ cmd: 'remove', name: 'Kasane' }),
+          SECRET,
+        ),
+      ).message,
+    );
+
+    check(
+      CharacterModeService.getCharacter('Kasane') !== null,
+      '`remove` refuses an env-defined character (it stays available)',
+    );
+    check(
+      !listStoredCharacters().some(
+        (character: { name: string }) =>
+          character.name.toLowerCase() === 'kasane',
+      ),
+      '`remove` of an env-only name writes nothing to the store',
+    );
+    check(
+      calls.length === callsBefore,
+      'a refused `remove` applies no mode change',
+    );
+  }
+
+  // 20. `remove` is de-duplicated by id like every other command.
+  {
+    let removals = 0;
+    const { handler } = makeContext({
+      removeDynamicCharacter: () => {
+        removals += 1;
+        return true;
+      },
+    });
+    const payload = command({
+      id: 'remove-dedupe-1',
+      cmd: 'remove',
+      name: 'Ghost',
+    });
+    const wire = encodeCommand(payload, SECRET);
+
+    await handler(makeMessage(wire).message);
+    await handler(makeMessage(wire).message);
+
+    check(removals === 1, 'a replayed `remove` id is applied only once');
   }
 
   // Extra guard: malformed payload validation.
