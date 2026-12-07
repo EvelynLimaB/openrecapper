@@ -15,6 +15,7 @@ const els = {
   labelName: document.getElementById('labelName'),
   status: document.getElementById('hudStatus'),
   slotStrip: document.getElementById('slotStrip'),
+  sceneTag: document.getElementById('sceneTag'),
   npcBox: document.getElementById('npcBox'),
   npcInput: document.getElementById('npcInput'),
   npcHint: document.getElementById('npcHint'),
@@ -74,6 +75,33 @@ function renderSlots(state) {
   els.slotStrip.hidden = slots.length === 0;
 }
 
+/** `Cena 2/3` pill; hidden while the config has a single scene. */
+function renderScene(state) {
+  const scene = state.scene && typeof state.scene === 'object' ? state.scene : null;
+  const count = scene ? Number(scene.count) || 0 : 0;
+  const index = scene ? Number(scene.index) || 0 : 0;
+  if (!scene || count <= 1 || index < 1) {
+    els.sceneTag.hidden = true;
+    els.sceneTag.textContent = '';
+    els.sceneTag.removeAttribute('title');
+    return;
+  }
+  els.sceneTag.hidden = false;
+  els.sceneTag.textContent = `Cena ${index}/${count}`;
+  els.sceneTag.title = scene.name
+    ? `Cena ${index}/${count} — ${scene.name}`
+    : `Cena ${index}/${count}`;
+}
+
+/**
+ * Compact mirrors `hud.compact`: CSS hides the slot strip and main pins the
+ * window to 120 px. NPC mode is always expanded (main forces it too).
+ */
+function renderCompact(state) {
+  const compact = Boolean(state.compact) && state.mode !== 'npc';
+  els.card.dataset.compact = compact ? 'true' : 'false';
+}
+
 function setNpcMode(mode) {
   const open = mode === 'npc';
   els.npcBox.classList.toggle('open', open);
@@ -93,6 +121,8 @@ function render(state) {
   current = state;
   renderMain(state);
   renderSlots(state);
+  renderScene(state);
+  renderCompact(state);
 
   const mode = state.mode === 'npc' ? 'npc' : 'normal';
   if (els.card.dataset.mode !== mode) setNpcMode(mode);
@@ -137,5 +167,16 @@ document.addEventListener('keydown', (event) => {
 });
 
 els.close.addEventListener('click', () => api.hide());
+
+/**
+ * Card click toggles compact/expanded. The NPC prompt keeps its own clicks
+ * (typing/focus) and the close button already has a handler; NPC mode is
+ * skipped because main forces the expanded window while the prompt is open.
+ */
+els.card.addEventListener('click', (event) => {
+  if (els.npcBox.contains(event.target) || els.close.contains(event.target)) return;
+  if (!current || current.mode === 'npc') return;
+  api.toggleCompact();
+});
 
 api.onState(render);

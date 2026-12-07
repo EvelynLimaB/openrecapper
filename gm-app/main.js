@@ -44,31 +44,54 @@ const DEFAULT_HOTKEYS = {
   dm: 'Control+Alt+0',
   npc: 'Control+Alt+N',
   resend: 'Control+Alt+R',
+  sceneNext: 'Control+Alt+PageDown',
+  scenePrev: 'Control+Alt+PageUp',
 };
 
-const HOTKEY_LABELS = { dm: 'DM', npc: 'novo NPC', resend: 'reenviar' };
+const HOTKEY_LABELS = {
+  dm: 'DM',
+  npc: 'novo NPC',
+  resend: 'reenviar',
+  sceneNext: 'próxima cena',
+  scenePrev: 'cena anterior',
+};
 
 /** Slot hotkey default: `Control+Alt+<slot>`. */
 function defaultAccelerator(slotNumber) {
   return Accelerator.slotAccelerator(slotNumber);
 }
 
+const DEFAULT_SLOT = {
+  slot: 1,
+  name: 'Personagem 1',
+  color: '#3498DB',
+  accelerator: defaultAccelerator(1),
+};
+
+const DEFAULT_SCENE = { id: 'main', name: 'Principal', slots: [{ ...DEFAULT_SLOT }], activeSlot: 1 };
+
 const DEFAULT_CONFIG = {
   webhookUrl: '',
   secret: '',
   dmUserId: '',
-  slots: [{ slot: 1, name: 'Personagem 1', color: '#3498DB', accelerator: defaultAccelerator(1) }],
-  activeSlot: 1,
+  scenes: [{ ...DEFAULT_SCENE, slots: [{ ...DEFAULT_SLOT }] }],
+  activeScene: 'main',
   alwaysOnTop: true,
   hotkeys: { ...DEFAULT_HOTKEYS },
-  hud: { enabled: true, position: 'bottom-right', hideAfterMs: 3000 },
+  hud: { enabled: true, position: 'bottom-right', hideAfterMs: 3000, compact: false },
 };
 
 /**
  * HUD (separate frameless window). `position` is a corner of the primary
  * display's work area; `hideAfterMs` is how long it stays after an update.
+ * `compact` hides the slot strip and pins the window to HUD_COMPACT_HEIGHT.
  */
-const HUD_DEFAULT = { enabled: true, position: 'bottom-right', hideAfterMs: 3000 };
+const HUD_DEFAULT = {
+  enabled: true,
+  position: 'bottom-right',
+  hideAfterMs: 3000,
+  compact: false,
+};
 const HUD_POSITIONS = ['bottom-right', 'bottom-left', 'top-right', 'top-left'];
 const HUD_MARGIN = 24;
 const HUD_WIDTH = 420;
@@ -79,6 +102,8 @@ const HUD_WIDTH = 420;
 const HUD_HEIGHT_MIN = 160;
 const HUD_HEIGHT_MAX = 260;
 const HUD_ROW_HEIGHT = 18;
+/** Compact HUD: label, colour and status only — no slot strip. */
+const HUD_COMPACT_HEIGHT = 120;
 const HUD_MIN_HIDE_MS = 1000;
 const HUD_MAX_HIDE_MS = 10000;
 
@@ -89,6 +114,17 @@ function hudHeightForSlots(slotCount) {
   const clamped = Math.max(1, Math.min(MAX_SLOTS, count));
   const height = HUD_HEIGHT_MIN + (clamped - 1) * HUD_ROW_HEIGHT;
   return Math.min(HUD_HEIGHT_MAX, Math.max(HUD_HEIGHT_MIN, height));
+}
+
+/**
+ * HUD height for a config: 120 when `hud.compact`, otherwise the usual
+ * height for the active scene's slot count. (NPC mode is expanded separately.)
+ */
+function hudHeightFor(config) {
+  if (config && config.hud && config.hud.compact) return HUD_COMPACT_HEIGHT;
+  const scene = activeSceneOf(config);
+  const slots = scene ? scene.slots : config && Array.isArray(config.slots) ? config.slots : [];
+  return hudHeightForSlots(slots.length);
 }
 
 /** Palette used for auto-coloured NPCs. */
@@ -220,10 +256,12 @@ function acceleratorKey(value) {
 }
 
 /**
- * Every shortcut in play: each slot plus dm/npc/resend. Rejects invalid or
- * duplicated accelerators so nothing is registered twice.
+ * Every shortcut in play: the active scene's slots plus the global hotkeys
+ * (dm/npc/resend/sceneNext/scenePrev). Rejects invalid or duplicated
+ * accelerators so nothing is registered twice. Shortcuts in other scenes are
+ * not compared: only the active scene registers them.
  * @param {Array<{slot:number,name:string,accelerator?:string}>} slots
- * @param {{dm?:string,npc?:string,resend?:string}} hotkeys
+ * @param {{dm?:string,npc?:string,resend?:string,sceneNext?:string,scenePrev?:string}} hotkeys
  */
 function validateShortcutSet(slots, hotkeys) {
   const entries = [];
@@ -234,7 +272,13 @@ function validateShortcutSet(slots, hotkeys) {
     });
   }
   for (const name of Object.keys(DEFAULT_HOTKEYS)) {
-    entries.push({ label: HOTKEY_LABELS[name] || name, accelerator: hotkeys ? hotkeys[name] : undefined });
+    // A missing key means "not configured yet", which the app fills with the
+    // default; only an explicit '' disables the shortcut.
+    const configured =
+      hotkeys && Object.prototype.hasOwnProperty.call(hotkeys, name)
+        ? hotkeys[name]
+        : DEFAULT_HOTKEYS[name];
+    entries.push({ label: HOTKEY_LABELS[name] || name, accelerator: configured });
   }
 
   const seen = new Map();
@@ -313,14 +357,126 @@ function normalizeHud(raw) {
   const hideAfterMs = Number.isFinite(asNumber)
     ? Math.min(HUD_MAX_HIDE_MS, Math.max(HUD_MIN_HIDE_MS, Math.round(asNumber)))
     : HUD_DEFAULT.hideAfterMs;
+  const compact = typeof source.compact === 'boolean' ? source.compact : HUD_DEFAULT.compact;
 
-  return { enabled, position, hideAfterMs };
+  return { enabled, position, hideAfterMs, compact };
+}
+
+// ---------------------------------------------------------------------------
+// Scenes: a page of slots. 1.1.0 stored one flat roster; 1.2.0 wraps it in a
+// `main` scene and keeps the legacy `slots`/`activeSlot` as live mirrors of
+// the active scene so the rest of the app (and older tests) keep working.
+// ---------------------------------------------------------------------------
+
+const MAX_SCENES = 12;
+const SCENE_NAME_MAX = 60;
+
+/** URL/file-safe id derived from a scene name (`Principal` -> `principal`). */
+function sceneSlug(value, fallback) {
+  const base = String(value == null ? '' : value)
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 32);
+  return base || fallback || 'cena';
+}
+
+/** `candidate` (slugged) or the first free `-2`, `-3`… variant. */
+function uniqueSceneId(candidate, usedIds) {
+  const used = usedIds instanceof Set ? usedIds : new Set(usedIds || []);
+  const base = sceneSlug(candidate, 'cena');
+  if (!used.has(base)) return base;
+  for (let n = 2; n < 1000; n += 1) {
+    const id = `${base}-${n}`;
+    if (!used.has(id)) return id;
+  }
+  return `${base}-${Date.now()}`;
+}
+
+function sceneIdFrom(name, scenes) {
+  return uniqueSceneId(name, new Set((scenes || []).map((scene) => scene.id)));
+}
+
+function sceneFor(config, id) {
+  const scenes = config && Array.isArray(config.scenes) ? config.scenes : [];
+  const key = String(id == null ? '' : id);
+  return scenes.find((scene) => scene.id === key) || null;
+}
+
+function activeSceneOf(config) {
+  if (!config || !Array.isArray(config.scenes) || config.scenes.length === 0) return null;
+  return sceneFor(config, config.activeScene) || config.scenes[0];
+}
+
+/**
+ * Id of the scene `direction` steps away (wrapping around), or null when there
+ * is only one scene. Pure: used by the scene hotkeys and pinned by the tests.
+ */
+function cycleScene(config, direction) {
+  const scenes = config && Array.isArray(config.scenes) ? config.scenes : [];
+  if (scenes.length < 2) return null;
+  const current = scenes.findIndex((scene) => scene.id === config.activeScene);
+  const step = Number(direction) < 0 ? -1 : 1;
+  const index = ((current < 0 ? 0 : current) + step + scenes.length) % scenes.length;
+  return scenes[index].id;
+}
+
+/** Point the legacy `slots`/`activeSlot` mirrors at the active scene. */
+function syncSceneMirrors(config) {
+  const scene = activeSceneOf(config);
+  if (!scene) return config;
+  config.activeScene = scene.id;
+  config.slots = scene.slots;
+  config.activeSlot = scene.activeSlot;
+  return config;
+}
+
+/**
+ * Scenes from a config. 1.1.0 configs (`slots` + `activeSlot`, no `scenes`)
+ * become a single `main`/Principal scene with every name, colour and shortcut
+ * preserved. Scenes without a single valid slot are dropped.
+ */
+function normalizeScenes(source) {
+  const rawScenes = Array.isArray(source.scenes) ? source.scenes : null;
+  if (rawScenes && rawScenes.length > 0) {
+    const usedIds = new Set();
+    const scenes = [];
+    for (const raw of rawScenes) {
+      if (!raw || typeof raw !== 'object') continue;
+      const slots = normalizeSlots(raw.slots);
+      if (slots.length === 0) continue;
+      const name =
+        clampName(raw.name).slice(0, SCENE_NAME_MAX) || `Cena ${scenes.length + 1}`;
+      const id = uniqueSceneId(raw.id || name, usedIds);
+      usedIds.add(id);
+      const requested = Number.parseInt(String(raw.activeSlot), 10);
+      const activeSlot = slots.some((slot) => slot.slot === requested)
+        ? requested
+        : slots[0].slot;
+      scenes.push({ id, name, slots, activeSlot });
+    }
+    if (scenes.length > 0) return scenes.slice(0, MAX_SCENES);
+  }
+
+  // Legacy 1.0/1.1 shape: one flat roster.
+  const slots = normalizeSlots(source.slots);
+  const roster = slots.length > 0 ? slots : [{ ...DEFAULT_SLOT }];
+  const requested = Number.parseInt(String(source.activeSlot), 10);
+  const activeSlot = roster.some((slot) => slot.slot === requested)
+    ? requested
+    : roster[0].slot;
+  return [{ id: 'main', name: 'Principal', slots: roster, activeSlot }];
 }
 
 function normalizeConfig(raw) {
   const source = raw && typeof raw === 'object' ? raw : {};
-  const slots = normalizeSlots(source.slots);
-  const activeSlot = Number.parseInt(String(source.activeSlot), 10);
+  const scenes = normalizeScenes(source);
+  const requestedScene = typeof source.activeScene === 'string' ? source.activeScene : '';
+  const activeScene = scenes.some((scene) => scene.id === requestedScene)
+    ? requestedScene
+    : scenes[0].id;
   const config = {
     webhookUrl: typeof source.webhookUrl === 'string' ? source.webhookUrl.trim() : '',
     // Trimmed: a secret that is only whitespace is not "configured".
@@ -329,16 +485,16 @@ function normalizeConfig(raw) {
     // safeStorage was unavailable; the UI warns about it.
     secretPlain: source.secretPlain === true,
     dmUserId: typeof source.dmUserId === 'string' ? source.dmUserId.trim() : '',
-    slots: slots.length > 0 ? slots : DEFAULT_CONFIG.slots.map((s) => ({ ...s })),
-    activeSlot: Number.isInteger(activeSlot) ? activeSlot : 0,
+    scenes,
+    activeScene,
+    // Mirrors of the active scene, rebuilt by syncSceneMirrors below.
+    slots: [],
+    activeSlot: 0,
     alwaysOnTop: typeof source.alwaysOnTop === 'boolean' ? source.alwaysOnTop : true,
     hotkeys: normalizeHotkeys(source.hotkeys),
     hud: normalizeHud(source.hud),
   };
-  if (!config.slots.some((s) => s.slot === config.activeSlot)) {
-    config.activeSlot = config.slots[0] ? config.slots[0].slot : 0;
-  }
-  return config;
+  return syncSceneMirrors(config);
 }
 
 function isConfigured(config) {
@@ -477,26 +633,30 @@ function parsePairCode(input) {
 
 /** Every shortcut back to the shipped defaults (used when import clashes). */
 function resetShortcuts(config) {
-  return {
-    ...config,
-    slots: config.slots.map((s) => ({ ...s, accelerator: defaultAccelerator(s.slot) })),
-    hotkeys: { ...DEFAULT_HOTKEYS },
-  };
+  const base = normalizeConfig(config);
+  const scenes = base.scenes.map((scene) => ({
+    ...scene,
+    slots: scene.slots.map((slot) => ({ ...slot, accelerator: defaultAccelerator(slot.slot) })),
+  }));
+  return normalizeConfig({ ...base, scenes, hotkeys: { ...DEFAULT_HOTKEYS } });
 }
 
 /**
- * Merge a parsed pair code into a config: slots replace the roster, the first
- * slot becomes active, and a null webhookUrl leaves the current one in place.
- * Accelerators already chosen for the same slot numbers are kept when they do
- * not collide with the other shortcuts.
+ * Merge a parsed pair code into a config. The code's slots replace the roster
+ * of the **active scene** only; the other scenes are preserved untouched. The
+ * first imported slot becomes active in that scene, and a null webhookUrl
+ * leaves the current one in place.
+ * Accelerators already chosen for the same slot numbers in the active scene
+ * are kept when they do not collide with the other shortcuts.
  */
 function applyPairCode(config, data) {
   const base = normalizeConfig(config);
-  const previous = new Map(base.slots.map((s) => [s.slot, s.accelerator]));
+  const target = activeSceneOf(base);
+  const previous = new Map((target ? target.slots : []).map((s) => [s.slot, s.accelerator]));
   // '' means "desativado": it is a real value, not a missing one, and it never
   // clashes with another shortcut, so it is kept out of the duplicate set.
   const used = new Set(
-    [base.hotkeys.dm, base.hotkeys.npc, base.hotkeys.resend]
+    [base.hotkeys.dm, base.hotkeys.npc, base.hotkeys.resend, base.hotkeys.sceneNext, base.hotkeys.scenePrev]
       .filter((value) => value !== '' && value != null)
       .map(acceleratorKey),
   );
@@ -516,11 +676,17 @@ function applyPairCode(config, data) {
     slots.push({ slot: entry.slot, name: entry.name, color: entry.color, accelerator });
   }
 
+  const targetId = target ? target.id : base.activeScene;
+  const scenes = base.scenes.map((scene) =>
+    scene.id === targetId
+      ? { ...scene, slots, activeSlot: slots[0].slot }
+      : scene,
+  );
   const next = {
     ...base,
     secret: data.secret,
-    slots,
-    activeSlot: slots[0].slot,
+    scenes,
+    activeScene: targetId,
   };
   // A pair code without dmUserId must not wipe the one already configured.
   // parsePairCode normalises a missing field to '', so an empty string is
@@ -818,18 +984,28 @@ const hudView = {
 };
 
 function labelColor(name) {
-  const slot = state.config.slots.find((s) => s.name === name);
+  const scene = activeSceneOf(state.config);
+  const slot = scene ? scene.slots.find((s) => s.name === name) : null;
   return slot ? slot.color : '';
 }
 
 function hudSnapshot() {
+  const config = state.config;
+  const scene = activeSceneOf(config);
+  const scenes = Array.isArray(config.scenes) ? config.scenes : [];
+  const index = scene ? scenes.findIndex((item) => item.id === scene.id) : -1;
+  const slots = scene ? scene.slots : config.slots;
   return {
     label: hudView.label,
     color: hudView.color,
     status: { ...hudView.status },
     mode: hudView.mode,
-    slots: state.config.slots.map((s) => ({ slot: s.slot, name: s.name, color: s.color })),
-    activeSlot: state.config.activeSlot,
+    slots: slots.map((s) => ({ slot: s.slot, name: s.name, color: s.color })),
+    activeSlot: scene ? scene.activeSlot : config.activeSlot,
+    compact: Boolean(config.hud.compact),
+    scene: scene
+      ? { id: scene.id, name: scene.name, index: index + 1, count: scenes.length }
+      : { id: '', name: '', index: 0, count: 0 },
   };
 }
 
@@ -888,7 +1064,11 @@ function hudBounds() {
   const { screen } = electron;
   const area = screen.getPrimaryDisplay().workArea;
   const position = state.config.hud.position;
-  const height = hudHeightForSlots(state.config.slots.length);
+  const scene = activeSceneOf(state.config);
+  const slotCount = scene ? scene.slots.length : state.config.slots.length;
+  // The NPC input needs the room, so NPC mode always uses the expanded height.
+  const height =
+    hudView.mode === 'npc' ? hudHeightForSlots(slotCount) : hudHeightFor(state.config);
   const x = position.endsWith('left')
     ? area.x + HUD_MARGIN
     : area.x + area.width - HUD_WIDTH - HUD_MARGIN;
@@ -986,7 +1166,31 @@ function openNpcHud() {
 function closeNpcHud() {
   if (hudView.mode !== 'npc') return;
   updateHud({ mode: 'normal', status: { kind: 'idle', text: 'Cancelado' } });
-  if (hud && !hud.isDestroyed() && hud.isVisible()) scheduleHudHide();
+  // Leave NPC mode before shrinking: hudBounds() reads hudView.mode.
+  if (hud && !hud.isDestroyed()) {
+    hud.setBounds(hudBounds());
+    if (hud.isVisible()) scheduleHudHide();
+  }
+}
+
+/**
+ * Compact/expanded HUD, toggled by clicking the HUD card. Persisted without
+ * touching the main window (the click already belongs to the HUD).
+ */
+function setHudCompact(compact) {
+  const next = Boolean(compact);
+  if (state.config.hud.compact === next) return { ok: true, state: snapshot() };
+  state.config.hud.compact = next;
+  if (hud && !hud.isDestroyed()) {
+    hud.setBounds(hudBounds());
+    hudNeedsReposition = false;
+  }
+  saveConfig(state.config).catch((err) =>
+    logEvent(`hud compact save erro: ${err.message}`),
+  );
+  broadcast();
+  sendHudState();
+  return { ok: true, state: snapshot() };
 }
 
 function setHudEnabled(enabled) {
@@ -1021,8 +1225,18 @@ function snapshot() {
     hasSecret: Boolean(config.secret),
     secretPlain: Boolean(config.secretPlain),
     dmUserId: config.dmUserId || '',
+    // Active scene mirror (kept for the existing roster UI) …
     slots: config.slots.map((s) => ({ ...s })),
     activeSlot: config.activeSlot,
+    // … plus the scene list: ids/names only, never slots twice.
+    scenes: config.scenes.map((scene, index) => ({
+      id: scene.id,
+      name: scene.name,
+      index: index + 1,
+      slotCount: scene.slots.length,
+      activeSlot: scene.activeSlot,
+    })),
+    activeScene: config.activeScene,
     alwaysOnTop: config.alwaysOnTop,
     hotkeys: { ...config.hotkeys },
     hud: { ...config.hud },
@@ -1083,6 +1297,10 @@ function prepareConfigForDisk(config, { available = false, encrypt } = {}) {
   delete out.secret;
   delete out.secretEnc;
   delete out.secretPlain;
+  // `slots`/`activeSlot` mirror the active scene in memory; the file keeps the
+  // canonical `scenes` + `activeScene` only, so there is one source of truth.
+  delete out.slots;
+  delete out.activeSlot;
 
   const secret = typeof config.secret === 'string' ? config.secret : '';
   const mode = secretStorageMode(Boolean(available), secret);
@@ -1292,12 +1510,14 @@ function sendAs(name) {
 }
 
 function sendSlot(slotNumber) {
-  const slot = state.config.slots.find((s) => s.slot === slotNumber);
-  if (!slot) {
+  const scene = activeSceneOf(state.config);
+  const slot = scene ? scene.slots.find((s) => s.slot === slotNumber) : null;
+  if (!scene || !slot) {
     setStatus('error', `Slot ${slotNumber} não existe — adicione no roster`);
     return Promise.resolve({ ok: false, message: 'slot vazio' });
   }
-  state.config.activeSlot = slot.slot;
+  scene.activeSlot = slot.slot;
+  syncSceneMirrors(state.config);
   // Best-effort persistence: never delay or fail the send because of the disk.
   saveConfig(state.config)
     .then(() => refreshTray())
@@ -1326,6 +1546,83 @@ async function createNpc(rawName) {
   const sent = await deliver({ payload, label: name });
   if (!sent.ok) return { ok: false, message: `create falhou: ${sent.message}` };
   return { ok: true, message: `NPC “${name}” ativo` };
+}
+
+// ---------------------------------------------------------------------------
+// Scenes (active page of slots)
+// ---------------------------------------------------------------------------
+
+/** Persist + re-register everything that depends on the active scene. */
+function afterSceneChange(message) {
+  // During a capture the shortcuts stay unregistered; resume re-registers.
+  if (!shortcutsSuspended) registerShortcuts();
+  refreshTray();
+  sendHudState();
+  broadcast();
+  saveConfig(state.config).catch((err) =>
+    setStatus('error', `Não foi possível salvar: ${err.message}`),
+  );
+  if (message) setStatus('ok', message);
+}
+
+function switchScene(sceneId) {
+  const scene = sceneFor(state.config, sceneId);
+  if (!scene) return { ok: false, message: 'cena inexistente' };
+  if (scene.id === state.config.activeScene) return { ok: true, state: snapshot() };
+  state.config.activeScene = scene.id;
+  syncSceneMirrors(state.config);
+  afterSceneChange(`Cena ativa: ${scene.name}`);
+  return { ok: true, state: snapshot() };
+}
+
+/** Scene hotkeys: step forward/back with wrap-around. */
+function cycleSceneBy(direction) {
+  const id = cycleScene(state.config, direction);
+  if (!id) {
+    setStatus('idle', 'Só há uma cena');
+    return { ok: false, message: 'só há uma cena' };
+  }
+  return switchScene(id);
+}
+
+function createScene(rawName) {
+  const config = state.config;
+  if (config.scenes.length >= MAX_SCENES) {
+    return { ok: false, message: `Máximo de ${MAX_SCENES} cenas` };
+  }
+  const name = clampName(rawName).slice(0, SCENE_NAME_MAX) || `Cena ${config.scenes.length + 1}`;
+  if (config.scenes.some((scene) => nameKey(scene.name) === nameKey(name))) {
+    return { ok: false, message: `Já existe uma cena chamada “${name}”` };
+  }
+  const id = sceneIdFrom(name, config.scenes);
+  const slot = {
+    slot: 1,
+    name: 'Personagem 1',
+    color: PALETTE[0],
+    accelerator: Accelerator.findFreeAccelerator([], config.hotkeys, 1),
+  };
+  config.scenes.push({ id, name, slots: [slot], activeSlot: 1 });
+  config.activeScene = id;
+  syncSceneMirrors(config);
+  afterSceneChange(`Cena criada: ${name}`);
+  return { ok: true, state: snapshot() };
+}
+
+function renameScene(rawName) {
+  const scene = activeSceneOf(state.config);
+  if (!scene) return { ok: false, message: 'nenhuma cena ativa' };
+  const name = clampName(rawName).slice(0, SCENE_NAME_MAX);
+  if (!name) return { ok: false, message: 'Informe o nome da cena' };
+  if (
+    state.config.scenes.some(
+      (other) => other.id !== scene.id && nameKey(other.name) === nameKey(name),
+    )
+  ) {
+    return { ok: false, message: `Já existe uma cena chamada “${name}”` };
+  }
+  scene.name = name;
+  afterSceneChange(`Cena renomeada: ${name}`);
+  return { ok: true, state: snapshot() };
 }
 
 // ---------------------------------------------------------------------------
@@ -1382,6 +1679,8 @@ function createWindow() {
 function buildTrayMenu() {
   const { Menu } = electron;
   const { hotkeys } = state.config;
+  const scenes = state.config.scenes;
+  const active = activeSceneOf(state.config) || scenes[0];
   const items = [
     { label: 'Mostrar janela', click: () => showWindow() },
     { label: 'Esconder janela', click: () => win && win.hide() },
@@ -1412,15 +1711,39 @@ function buildTrayMenu() {
       },
     },
   ];
-  for (const slot of state.config.slots) {
-    const marker = slot.slot === state.config.activeSlot ? '● ' : '   ';
-    items.push({
-      label: `${marker}${slot.slot}. ${slot.name}  (${slot.accelerator})`,
-      click: () => {
-        sendSlot(slot.slot);
+  items.push({
+    label: 'Cena',
+    submenu: [
+      ...scenes.map((scene, index) => ({
+        label: `${index + 1}. ${scene.name}`,
+        type: 'radio',
+        checked: scene.id === state.config.activeScene,
+        click: () => {
+          switchScene(scene.id);
+        },
+      })),
+      { type: 'separator' },
+      ...active.slots.map((slot) => ({
+        label: `${slot.slot === active.activeSlot ? '● ' : '   '}${slot.slot}. ${slot.name}  (${slot.accelerator || 'sem atalho'})`,
+        click: () => {
+          sendSlot(slot.slot);
+        },
+      })),
+      { type: 'separator' },
+      {
+        label: `Próxima cena  (${hotkeys.sceneNext || '—'})`,
+        click: () => {
+          cycleSceneBy(1);
+        },
       },
-    });
-  }
+      {
+        label: `Cena anterior  (${hotkeys.scenePrev || '—'})`,
+        click: () => {
+          cycleSceneBy(-1);
+        },
+      },
+    ],
+  });
   items.push(
     { type: 'separator' },
     {
@@ -1495,16 +1818,27 @@ function registerShortcuts() {
   };
 
   const { hotkeys } = state.config;
+  const scene = activeSceneOf(state.config);
 
   register(hotkeys.dm, 'DM', () => {
     sendAs('DM');
   });
 
-  for (const slot of state.config.slots) {
+  // Only the active scene's slots are registered: the other pages keep their
+  // accelerators in config and are (re)bound when the scene is switched.
+  for (const slot of scene ? scene.slots : []) {
     register(slot.accelerator, `slot ${slot.slot} (${slot.name})`, () => {
       sendSlot(slot.slot);
     });
   }
+
+  register(hotkeys.sceneNext, 'próxima cena', () => {
+    cycleSceneBy(1);
+  });
+
+  register(hotkeys.scenePrev, 'cena anterior', () => {
+    cycleSceneBy(-1);
+  });
 
   register(hotkeys.npc, 'novo NPC', () => {
     if (state.config.hud.enabled) {
@@ -1575,7 +1909,10 @@ function resumeShortcuts() {
 
 function handleSaveConfig(draft) {
   const input = draft && typeof draft === 'object' ? draft : {};
-  const next = { ...state.config, slots: state.config.slots.map((s) => ({ ...s })) };
+  // normalizeConfig clones deeply enough that editing `next` never touches the
+  // live config (scenes, slots and hotkeys are fresh objects).
+  const next = normalizeConfig(state.config);
+  const scene = activeSceneOf(next);
 
   if (typeof input.webhookUrl === 'string') {
     const check = validateWebhookUrl(input.webhookUrl.trim());
@@ -1607,15 +1944,19 @@ function handleSaveConfig(draft) {
     if (slots.length !== input.slots.length) {
       return { ok: false, message: 'Mantenha nome em todos os slots' };
     }
-    next.slots = slots;
+    // The roster being edited is the active scene's; other scenes stay as-is.
+    scene.slots = slots;
+    if (!scene.slots.some((s) => s.slot === scene.activeSlot)) {
+      scene.activeSlot = scene.slots[0].slot;
+    }
   }
-  // Two characters with the same name make the HUD/labels ambiguous and would
-  // collide in the bot's roster: refuse the save with the clashing names.
-  const duplicateNames = findDuplicateNames(next.slots);
+  // Two characters with the same name make the HUD/labels ambiguous. The rule
+  // is per scene: the same name in two different scenes is allowed.
+  const duplicateNames = findDuplicateNames(scene.slots);
   if (duplicateNames.length > 0) {
     return {
       ok: false,
-      message: `Nomes duplicados no roster: ${duplicateNames.join(', ')} — use nomes distintos`,
+      message: `Nomes duplicados na cena: ${duplicateNames.join(', ')} — use nomes distintos`,
     };
   }
   if (input.hotkeys && typeof input.hotkeys === 'object' && !Array.isArray(input.hotkeys)) {
@@ -1635,7 +1976,13 @@ function handleSaveConfig(draft) {
     next.hotkeys = hotkeys;
   }
   if (Number.isInteger(input.activeSlot)) {
-    next.activeSlot = input.activeSlot;
+    scene.activeSlot = input.activeSlot;
+  }
+  if (!scene.slots.some((s) => s.slot === scene.activeSlot)) {
+    scene.activeSlot = scene.slots[0].slot;
+  }
+  if (typeof input.activeScene === 'string' && sceneFor(next, input.activeScene)) {
+    next.activeScene = input.activeScene;
   }
   if (typeof input.alwaysOnTop === 'boolean') {
     next.alwaysOnTop = input.alwaysOnTop;
@@ -1645,15 +1992,14 @@ function handleSaveConfig(draft) {
     if (typeof input.hud.enabled === 'boolean') merged.enabled = input.hud.enabled;
     if (typeof input.hud.position === 'string') merged.position = input.hud.position;
     if (input.hud.hideAfterMs != null) merged.hideAfterMs = input.hud.hideAfterMs;
+    if (typeof input.hud.compact === 'boolean') merged.compact = input.hud.compact;
     next.hud = normalizeHud(merged);
   }
 
+  syncSceneMirrors(next);
+
   const shortcuts = validateShortcutSet(next.slots, next.hotkeys);
   if (!shortcuts.ok) return { ok: false, message: shortcuts.message };
-
-  if (!next.slots.some((s) => s.slot === next.activeSlot)) {
-    next.activeSlot = next.slots[0].slot;
-  }
 
   state.config = next;
   applyAlwaysOnTop(next.alwaysOnTop);
@@ -1793,18 +2139,27 @@ function registerIpc() {
   ipcMain.handle(
     'slot:activate',
     guardedHandle((_event, slotNumber) => {
-      const slot = state.config.slots.find((s) => s.slot === Number(slotNumber));
-      if (!slot) return { ok: false, message: 'slot inexistente' };
-      state.config.activeSlot = slot.slot;
+      const scene = activeSceneOf(state.config);
+      const slot = scene ? scene.slots.find((s) => s.slot === Number(slotNumber)) : null;
+      if (!scene || !slot) return { ok: false, message: 'slot inexistente' };
+      scene.activeSlot = slot.slot;
+      syncSceneMirrors(state.config);
       saveConfig(state.config)
         .then(() => {
           refreshTray();
+          sendHudState();
           setStatus('ok', `Slot ativo: ${slot.name}`);
         })
         .catch((err) => setStatus('error', `Não foi possível salvar: ${err.message}`));
       return { ok: true, state: snapshot() };
     }),
   );
+
+  // Scenes: the renderer only sends the id/name; ids and slots are built here.
+  ipcMain.handle('scene:switch', guardedHandle((_event, id) => switchScene(id)));
+  ipcMain.handle('scene:create', guardedHandle((_event, name) => createScene(name)));
+  ipcMain.handle('scene:rename', guardedHandle((_event, name) => renameScene(name)));
+  ipcMain.handle('scene:cycle', guardedHandle((_event, direction) => cycleSceneBy(direction)));
 
   ipcMain.handle('npc:create', guardedHandle((_event, name) => createNpc(name)));
 
@@ -1854,6 +2209,15 @@ function registerIpc() {
     guardedOn(() => {
       closeNpcHud();
       hideHud(true);
+    }),
+  );
+
+  // Click on the HUD card: compact <-> expanded. NPC mode forces expanded.
+  ipcMain.on(
+    'hud:toggle-compact',
+    guardedOn(() => {
+      if (hudView.mode === 'npc') return;
+      setHudCompact(!state.config.hud.compact);
     }),
   );
 
@@ -1965,6 +2329,14 @@ module.exports = {
   normalizeSlots,
   normalizeHotkeys,
   normalizeHud,
+  normalizeScenes,
+  sceneFor,
+  activeSceneOf,
+  syncSceneMirrors,
+  cycleScene,
+  uniqueSceneId,
+  sceneIdFrom,
+  MAX_SCENES,
   normalizeAccelerator,
   acceleratorKey,
   validateShortcutSet,
@@ -1984,6 +2356,8 @@ module.exports = {
   validateWebhookUrl,
   buildNpcCommand,
   hudHeightForSlots,
+  hudHeightFor,
+  HUD_COMPACT_HEIGHT,
   secretStorageMode,
   prepareConfigForDisk,
   readSecretFromDisk,

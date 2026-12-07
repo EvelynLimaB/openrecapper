@@ -20,6 +20,11 @@ const {
   findFreeAccelerator,
   buildNpcCommand,
   hudHeightForSlots,
+  hudHeightFor,
+  HUD_COMPACT_HEIGHT,
+  sceneFor,
+  activeSceneOf,
+  cycleScene,
   findDuplicateNames,
   secretStorageMode,
   prepareConfigForDisk,
@@ -271,6 +276,7 @@ test('8c. migra config antiga com hud padrao', () => {
     enabled: true,
     position: 'bottom-right',
     hideAfterMs: 3000,
+    compact: false,
   });
 });
 
@@ -284,6 +290,7 @@ test('8d. normalizeConfig preserva hud valido', () => {
     enabled: false,
     position: 'top-left',
     hideAfterMs: 5000,
+    compact: false,
   });
 });
 
@@ -305,6 +312,7 @@ test('8e. normalizeConfig corrige hud invalido', () => {
     enabled: true,
     position: 'bottom-right',
     hideAfterMs: 3000,
+    compact: false,
   });
 });
 
@@ -616,6 +624,197 @@ test('30. secretPlain quando safeStorage indisponível', () => {
   // An empty secret writes neither field.
   const empty = prepareConfigForDisk({ secret: '' }, { available: true });
   assert.deepStrictEqual(empty, {});
+});
+
+console.log('\ncenas');
+
+// 31. A 1.1.0 config (flat slots + activeSlot) becomes the `main` scene.
+test('31. migra 1.1.0 (slots+activeSlot) para a cena main', () => {
+  const legacy = {
+    secret: 'legacy-secret',
+    slots: [
+      { slot: 2, name: 'Aoi', color: '#E74C3C', accelerator: 'Control+Shift+9' },
+      { slot: 1, name: 'Kasane', color: '#3498DB', accelerator: '' },
+    ],
+    activeSlot: 2,
+  };
+  const config = normalizeConfig(legacy);
+  assert.strictEqual(config.scenes.length, 1);
+  assert.strictEqual(config.activeScene, 'main');
+  const scene = config.scenes[0];
+  assert.strictEqual(scene.id, 'main');
+  assert.strictEqual(scene.name, 'Principal');
+  assert.strictEqual(scene.activeSlot, 2);
+  // Names, colours and shortcuts survive the migration untouched.
+  assert.deepStrictEqual(
+    scene.slots.map((s) => [s.slot, s.name, s.color, s.accelerator]),
+    [
+      [1, 'Kasane', '#3498DB', ''],
+      [2, 'Aoi', '#E74C3C', 'Control+Shift+9'],
+    ],
+  );
+  // Legacy mirrors point at the active scene.
+  assert.strictEqual(config.slots, scene.slots);
+  assert.strictEqual(config.activeSlot, 2);
+});
+
+// 32. sceneFor finds by id; activeSceneOf follows `activeScene` and the mirrors.
+test('32. sceneFor/activeSceneOf resolvem a cena', () => {
+  const config = normalizeConfig({
+    scenes: [
+      { id: 'main', name: 'Principal', slots: [{ slot: 1, name: 'A', color: '#111111' }] },
+      {
+        id: 'taverna',
+        name: 'Taverna',
+        slots: [{ slot: 1, name: 'B', color: '#222222', accelerator: 'Control+Alt+2' }],
+        activeSlot: 1,
+      },
+    ],
+    activeScene: 'taverna',
+  });
+  assert.strictEqual(activeSceneOf(config).id, 'taverna');
+  assert.strictEqual(sceneFor(config, 'main').name, 'Principal');
+  assert.strictEqual(sceneFor(config, 'nope'), null);
+  assert.strictEqual(config.slots[0].name, 'B');
+  assert.strictEqual(config.activeSlot, 1);
+});
+
+// 33. Scene cycle steps and wraps both ways; one scene has nowhere to go.
+test('33. cycleScene anda e dá a volta', () => {
+  const config = normalizeConfig({
+    scenes: [
+      { id: 'a', name: 'A', slots: [{ slot: 1, name: 'A', color: '#111111' }] },
+      { id: 'b', name: 'B', slots: [{ slot: 1, name: 'B', color: '#222222' }] },
+      { id: 'c', name: 'C', slots: [{ slot: 1, name: 'C', color: '#333333' }] },
+    ],
+    activeScene: 'a',
+  });
+  assert.strictEqual(cycleScene(config, 1), 'b');
+  assert.strictEqual(cycleScene({ ...config, activeScene: 'b' }, 1), 'c');
+  assert.strictEqual(cycleScene({ ...config, activeScene: 'c' }, 1), 'a');
+  assert.strictEqual(cycleScene(config, -1), 'c');
+  assert.strictEqual(cycleScene(normalizeConfig({}), 1), null);
+});
+
+// 34. Only the active scene's slots are validated: the same accelerator may
+// live in different scenes, but not twice inside one.
+test('34. validateShortcutSet só considera a cena ativa', () => {
+  const config = normalizeConfig({
+    scenes: [
+      { id: 'a', name: 'A', slots: [{ slot: 1, name: 'A', color: '#111111', accelerator: 'Control+Alt+1' }] },
+      {
+        id: 'b',
+        name: 'B',
+        slots: [
+          { slot: 1, name: 'B', color: '#222222', accelerator: 'Control+Alt+1' },
+          { slot: 2, name: 'B2', color: '#333333', accelerator: 'Control+Alt+2' },
+        ],
+      },
+    ],
+    activeScene: 'a',
+  });
+  assert.strictEqual(validateShortcutSet(activeSceneOf(config).slots, config.hotkeys).ok, true);
+  assert.strictEqual(validateShortcutSet(sceneFor(config, 'b').slots, config.hotkeys).ok, true);
+
+  const clash = normalizeConfig({
+    scenes: [
+      {
+        id: 'a',
+        name: 'A',
+        slots: [
+          { slot: 1, name: 'A', color: '#111111', accelerator: 'Control+Alt+1' },
+          { slot: 2, name: 'A2', color: '#222222', accelerator: 'control+alt+1' },
+        ],
+      },
+    ],
+  });
+  assert.strictEqual(validateShortcutSet(activeSceneOf(clash).slots, clash.hotkeys).ok, false);
+});
+
+// 35. Compact HUD is pinned to 120; expanded still follows the slot count.
+test('35. HUD compacto mede 120 e expandido segue os slots', () => {
+  const slots = [1, 2, 3].map((n) => ({ slot: n, name: `P${n}`, color: '#111111' }));
+  const compact = normalizeConfig({ slots, hud: { compact: true } });
+  assert.strictEqual(HUD_COMPACT_HEIGHT, 120);
+  assert.strictEqual(hudHeightFor(compact), 120);
+  const expanded = normalizeConfig({ slots, hud: { compact: false } });
+  assert.strictEqual(hudHeightFor(expanded), hudHeightForSlots(3));
+  assert.ok(hudHeightFor(expanded) > 120);
+});
+
+// 36. findFreeAccelerator sees the active scene's slots only.
+test('36. findFreeAccelerator olha só os slots da cena ativa', () => {
+  const config = normalizeConfig({
+    scenes: [
+      { id: 'a', name: 'A', slots: [{ slot: 1, name: 'A', color: '#111111', accelerator: 'Control+Alt+1' }] },
+      {
+        id: 'b',
+        name: 'B',
+        slots: [
+          { slot: 1, name: 'B', color: '#222222', accelerator: 'Control+Alt+1' },
+          { slot: 2, name: 'B2', color: '#333333', accelerator: 'Control+Alt+2' },
+        ],
+      },
+    ],
+    activeScene: 'b',
+  });
+  const active = activeSceneOf(config);
+  // 1 and 2 are taken in the active scene; 3 is free (scene A does not matter).
+  assert.strictEqual(findFreeAccelerator(active.slots, config.hotkeys, 1), 'Control+Alt+3');
+  assert.strictEqual(findFreeAccelerator(config.slots, config.hotkeys, 3), 'Control+Alt+3');
+});
+
+// 37. Duplicate names are a per-scene rule.
+test('37. nomes duplicados só contam dentro da mesma cena', () => {
+  const config = normalizeConfig({
+    scenes: [
+      { id: 'a', name: 'A', slots: [{ slot: 1, name: 'Kasane', color: '#111111' }] },
+      {
+        id: 'b',
+        name: 'B',
+        slots: [
+          { slot: 1, name: 'Kasane', color: '#222222' },
+          { slot: 2, name: 'kasane ', color: '#333333' },
+        ],
+      },
+    ],
+    activeScene: 'a',
+  });
+  assert.deepStrictEqual(findDuplicateNames(activeSceneOf(config).slots), []);
+  assert.deepStrictEqual(findDuplicateNames(sceneFor(config, 'b').slots), ['Kasane']);
+});
+
+// 38. An imported pair code replaces the active scene and keeps the others.
+test('38. applyPairCode substitui só os slots da cena ativa', () => {
+  const base = normalizeConfig({
+    scenes: [
+      {
+        id: 'main',
+        name: 'Principal',
+        slots: [{ slot: 1, name: 'Velho', color: '#111111', accelerator: 'Control+Shift+1' }],
+      },
+      {
+        id: 'taverna',
+        name: 'Taverna',
+        slots: [{ slot: 1, name: 'Taverna', color: '#222222', accelerator: 'Control+Shift+2' }],
+      },
+    ],
+    activeScene: 'taverna',
+    webhookUrl: WEBHOOK,
+    secret: 'old-secret',
+  });
+  const parsed = parsePairCode(makeCode(GOOD));
+  assert.strictEqual(parsed.ok, true, parsed.message);
+  const next = applyPairCode(base, parsed.data);
+
+  assert.strictEqual(next.activeScene, 'taverna');
+  // Untouched scene keeps its name, colour and shortcut.
+  assert.deepStrictEqual(sceneFor(next, 'main').slots.map((s) => s.name), ['Velho']);
+  assert.strictEqual(sceneFor(next, 'main').slots[0].accelerator, 'Control+Shift+1');
+  // Active scene is replaced by the imported roster (NPCs persisted by 1.4.0).
+  assert.deepStrictEqual(next.slots.map((s) => s.name), ['Kasane', 'Aoi']);
+  assert.strictEqual(next.activeSlot, 1);
+  assert.strictEqual(validateShortcutSet(next.slots, next.hotkeys).ok, true);
 });
 
 if (failures.length > 0) {

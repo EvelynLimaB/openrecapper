@@ -32,6 +32,15 @@ contextBridge.exposeInMainWorld('gm', {
 
   activateSlot: (slotNumber) => ipcRenderer.invoke('slot:activate', slotNumber),
 
+  /**
+   * Scenes: one page of slots each. `renameScene` names the *active* scene,
+   * which is the contract main implements (`scene:rename` takes only a name).
+   */
+  switchScene: (id) => ipcRenderer.invoke('scene:switch', id),
+  createScene: (name) => ipcRenderer.invoke('scene:create', name),
+  renameScene: (name) => ipcRenderer.invoke('scene:rename', name),
+  cycleScene: (delta) => ipcRenderer.invoke('scene:cycle', delta),
+
   /** One atomic `create` (bot registers + applies) with an auto colour. */
   createNpc: (name) => ipcRenderer.invoke('npc:create', name),
 

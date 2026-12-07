@@ -24,8 +24,14 @@ const PALETTE = [
   '#95A5A6',
 ];
 
-const HOTKEY_NAMES = ['dm', 'npc', 'resend'];
-const HOTKEY_LABELS = { dm: 'DM', npc: 'novo NPC', resend: 'reenviar último' };
+const HOTKEY_NAMES = ['dm', 'npc', 'resend', 'sceneNext', 'scenePrev'];
+const HOTKEY_LABELS = {
+  dm: 'DM',
+  npc: 'novo NPC',
+  resend: 'reenviar último',
+  sceneNext: 'próxima cena',
+  scenePrev: 'cena anterior',
+};
 
 const els = {
   lastLabel: document.getElementById('lastLabel'),
@@ -46,12 +52,18 @@ const els = {
   hotkeyDm: document.getElementById('hotkeyDm'),
   hotkeyNpc: document.getElementById('hotkeyNpc'),
   hotkeyResend: document.getElementById('hotkeyResend'),
+  hotkeySceneNext: document.getElementById('hotkeySceneNext'),
+  hotkeyScenePrev: document.getElementById('hotkeyScenePrev'),
   saveHotkeys: document.getElementById('saveHotkeys'),
   hotkeyHint: document.getElementById('hotkeyHint'),
   footDm: document.getElementById('footDm'),
   footSlots: document.getElementById('footSlots'),
   footNpc: document.getElementById('footNpc'),
   footResend: document.getElementById('footResend'),
+  sceneSelect: document.getElementById('sceneSelect'),
+  sceneName: document.getElementById('sceneName'),
+  sceneNew: document.getElementById('sceneNew'),
+  sceneRename: document.getElementById('sceneRename'),
   roster: document.getElementById('roster'),
   addSlot: document.getElementById('addSlot'),
   saveSlots: document.getElementById('saveSlots'),
@@ -68,6 +80,7 @@ const els = {
 
 let state = null;
 let rosterSignature = '';
+let sceneSignature = '';
 let busy = false;
 
 /** In-memory drafts: nothing is persisted until Salvar. */
@@ -646,7 +659,14 @@ function createShortcutControl({ id, label, value, onCommit }) {
 function ensureHotkeyControls() {
   for (const name of HOTKEY_NAMES) {
     if (hotkeyControls.has(name)) continue;
-    const container = { dm: els.hotkeyDm, npc: els.hotkeyNpc, resend: els.hotkeyResend }[name];
+    const container = {
+      dm: els.hotkeyDm,
+      npc: els.hotkeyNpc,
+      resend: els.hotkeyResend,
+      sceneNext: els.hotkeySceneNext,
+      scenePrev: els.hotkeyScenePrev,
+    }[name];
+    if (!container) continue;
     const control = createShortcutControl({
       id: `hotkey:${name}`,
       label: HOTKEY_LABELS[name],
@@ -895,11 +915,35 @@ function renderRoster(force) {
   els.addSlot.disabled = state.slots.length >= 9;
 }
 
+/** Scene dropdown + name field. Only rebuilt when a scene id/name changes. */
+function renderScenes() {
+  const scenes = state.scenes || [];
+  const signature = `${scenes.map((scene) => `${scene.id}:${scene.name}`).join('|')}|${state.activeScene}`;
+  if (signature !== sceneSignature) {
+    sceneSignature = signature;
+    els.sceneSelect.textContent = '';
+    for (const scene of scenes) {
+      const option = document.createElement('option');
+      option.value = scene.id;
+      option.textContent = `${scene.index}. ${scene.name}`;
+      els.sceneSelect.append(option);
+    }
+  }
+  if (document.activeElement !== els.sceneSelect) {
+    els.sceneSelect.value = state.activeScene;
+  }
+  if (document.activeElement !== els.sceneName) {
+    const active = scenes.find((scene) => scene.id === state.activeScene);
+    els.sceneName.value = active ? active.name : '';
+  }
+}
+
 function render() {
   if (!state) return;
   reconcileDrafts();
   els.lastLabel.textContent = state.lastLabel || '—';
   els.lastLabel.style.color = state.lastLabel ? 'var(--text)' : 'var(--muted)';
+  renderScenes();
   renderStatus();
   renderConfig();
   renderRoster(false);
@@ -1089,6 +1133,38 @@ function addSlot() {
   persist({ slots }, 'Slot adicionado');
 }
 
+/** Shared handler for the three scene IPCs: adopt the returned state. */
+async function sceneAction(promise, okMessage) {
+  try {
+    const result = await promise;
+    if (result && result.ok && result.state) {
+      state = result.state;
+      resetDrafts();
+      rosterSignature = '';
+      sceneSignature = '';
+      render();
+      setConfigMsg(okMessage || 'Cena atualizada', 'ok');
+      return;
+    }
+    reportInvalid((result && result.message) || 'Não foi possível atualizar a cena');
+  } catch (err) {
+    reportInvalid(`Erro na cena: ${err.message}`);
+  }
+}
+
+function switchScene(id) {
+  if (!id || id === state.activeScene) return;
+  sceneAction(api.switchScene(id), 'Cena trocada');
+}
+
+function createScene() {
+  sceneAction(api.createScene(els.sceneName.value.trim()), 'Cena criada');
+}
+
+function renameScene() {
+  sceneAction(api.renameScene(els.sceneName.value.trim()), 'Cena renomeada');
+}
+
 async function resend() {
   if (!els.resend) return;
   els.resend.disabled = true;
@@ -1214,6 +1290,9 @@ function wire() {
     persistHud({ hideAfterMs: seconds * 1000 });
   });
   els.addSlot.addEventListener('click', addSlot);
+  els.sceneSelect.addEventListener('change', () => switchScene(els.sceneSelect.value));
+  els.sceneNew.addEventListener('click', createScene);
+  els.sceneRename.addEventListener('click', renameScene);
   els.npcCard.addEventListener('submit', submitNpc);
   els.npcCancel.addEventListener('click', closeNpcPrompt);
   els.npcOverlay.addEventListener('mousedown', (event) => {
@@ -1246,7 +1325,15 @@ async function boot() {
   }
 
   api.onState((next) => {
+    // A scene switch (hotkey, tray) brings a different roster with the same
+    // slot numbers: drafts must start over or they show the old scene's names.
+    const previousScene = state ? state.activeScene : null;
     state = next;
+    if (previousScene && next.activeScene && previousScene !== next.activeScene) {
+      resetDrafts();
+      rosterSignature = '';
+      sceneSignature = '';
+    }
     // Keep unsaved captures: only reconcile slots that appeared/disappeared.
     reconcileDrafts();
     render();

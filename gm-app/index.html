@@ -161,6 +161,13 @@
       .row.between {
         justify-content: space-between;
       }
+      /* Scene bar: select + name share the width, the two buttons stay compact. */
+      .scene-bar {
+        align-items: flex-end;
+      }
+      .scene-bar > button {
+        flex: 0 0 auto;
+      }
       button {
         font-family: inherit;
         font-size: 12px;
@@ -474,9 +481,17 @@
           <span>Novo NPC</span>
           <div class="shortcut" id="hotkeyNpc" data-hotkey="npc"></div>
         </div>
-        <div class="field" style="margin-bottom: 0">
+        <div class="field">
           <span>Reenviar último</span>
           <div class="shortcut" id="hotkeyResend" data-hotkey="resend"></div>
+        </div>
+        <div class="field">
+          <span>Próxima cena</span>
+          <div class="shortcut" id="hotkeySceneNext" data-hotkey="sceneNext"></div>
+        </div>
+        <div class="field" style="margin-bottom: 0">
+          <span>Cena anterior</span>
+          <div class="shortcut" id="hotkeyScenePrev" data-hotkey="scenePrev"></div>
         </div>
         <div class="row between" style="margin-top: 9px">
           <span class="empty" id="hotkeyHint">Alterações só valem ao salvar.</span>
@@ -488,7 +503,8 @@
         <h2>HUD</h2>
         <p class="note">
           Janela separada, sempre no topo, que some sozinha depois do envio. O atalho
-          <b>Novo NPC</b> abre o campo de nome no HUD.
+          <b>Novo NPC</b> abre o campo de nome no HUD. Clique no cartão do HUD para
+          alternar entre <b>compacto</b> (sem a faixa de slots) e expandido.
         </p>
         <div class="row between">
           <label class="check">
@@ -520,6 +536,29 @@
           Cada slot tem um personagem. <b>↑ ↓</b> trocam o personagem com o slot vizinho —
           o atalho fica com o slot, não com o personagem. Nome, cor, ordem e atalhos só
           valem em <b>Salvar atalhos</b>.
+        </p>
+        <div class="row scene-bar" style="margin-bottom: 9px">
+          <label class="field" style="flex: 1 1 34%; margin: 0; min-width: 0">
+            <span>Cena</span>
+            <select id="sceneSelect" aria-label="Cena ativa"></select>
+          </label>
+          <label class="field" style="flex: 1 1 34%; margin: 0; min-width: 0">
+            <span>Nome da cena</span>
+            <input
+              id="sceneName"
+              type="text"
+              maxlength="40"
+              spellcheck="false"
+              autocomplete="off"
+              placeholder="Nome da cena"
+            />
+          </label>
+          <button id="sceneNew" class="tiny" type="button" title="Cria uma cena com este nome">Nova</button>
+          <button id="sceneRename" class="tiny" type="button" title="Renomeia a cena ativa">Renomear</button>
+        </div>
+        <p class="note" style="margin-bottom: 6px">
+          Cada cena tem o pr&oacute;prio roster. Importar um c&oacute;digo <b>/pair</b>
+          substitui apenas a cena ativa.
         </p>
         <ul id="roster"></ul>
         <div class="row between" style="margin-top: 9px">

@@ -21,5 +21,7 @@ contextBridge.exposeInMainWorld('hud', {
   /** Create an NPC (`add` + `as`); main clamps and validates the name. */
   submitNpc: (name) => ipcRenderer.send('hud:npc-submit', String(name == null ? '' : name)),
   cancelNpc: () => ipcRenderer.send('hud:npc-cancel'),
+  /** Click on the card: main flips `hud.compact` and resizes the window. */
+  toggleCompact: () => ipcRenderer.send('hud:toggle-compact'),
   hide: () => ipcRenderer.send('hud:close'),
 });

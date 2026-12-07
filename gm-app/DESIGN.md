@@ -37,10 +37,11 @@ Uma segunda `BrowserWindow`, sempre visível durante a mesa:
 - **Some sozinho em 3 s** depois de mostrar um envio (fade/`setOpacity`), e volta
   ao apertar um atalho.
 - Mostra: **rótulo atual**, **cor do slot**, **faixa dos slots** (1..9 com o ativo
-  destacado) e **status** (enviado / erro / pendente). O `activeSlot` é
-  persistido junto da configuração, então o HUD reabre no mesmo slot após um
-  restart.
-- Clique no HUD abre a janela de configuração.
+  destacado), **status** (enviado / erro / pendente) e, com mais de uma cena, a
+  pílula `Cena 2/3`. O `activeSlot` é persistido **por cena**, então o HUD reabre
+  no mesmo slot após um restart.
+- **Clique no cartão** alterna **compacto** ↔ expandido (ver 2.9). A janela de
+  configuração abre pela bandeja, não pelo HUD.
 - `contextIsolation: true`, `nodeIntegration: false`, `sandbox: true`; todo o
   estado vem pelo preload, como na janela principal.
 
@@ -70,7 +71,9 @@ Já implementado em `accelerator.js` + `renderer.js`:
   vence o `key` (com NumLock desligado o `key` vem `End`/`Seta`/`Delete`);
   **mantenha o NumLock ligado** para o registro global da combinação;
 - `code` resolve teclas ambíguas (`Digit1` → `1`, `Numpad1` → `num1`);
-- duplicata é recusada na hora, contra **slots + dm + npc + resend**;
+- duplicata é recusada na hora, contra **slots da cena ativa + dm + npc + resend +
+  sceneNext + scenePrev**; outra cena pode repetir o mesmo combo, porque só a cena
+  ativa fica registrada no `globalShortcut`;
 - o valor fica **em memória** e só é gravado ao clicar **Salvar**;
 - clicar fora ou `Tab` cancela; o modo é anunciado por `role="status"`.
 
@@ -91,11 +94,25 @@ contra um bot antigo não cria NPC.
 
 ### 2.5 Cenas
 
-- Uma cena é uma **página de 9 slots** (`scenes: [{ id, name, slots: [...] }]`).
-- `Ctrl+Alt+PageUp` / `Ctrl+Alt+PageDown` trocam de cena (atalhos fixos, não
-  capturáveis, para não colidir com os slots).
-- O HUD mostra `cena 2/3` junto da faixa.
-- Trocar de cena é local: só muda qual slot cada número ativa.
+**Feito na 1.2.0.**
+
+- Uma cena é uma **página de slots** (`scenes: [{ id, name, activeSlot, slots }]`);
+  `activeScene` diz qual está no ar. O formato 1.1.0 (roster plano) migra para uma
+  cena `principal` sem perder slots nem atalhos.
+- O painel **Roster** ganha a barra de cena: `select` para trocar, campo de nome,
+  **Nova** e **Renomear**. Nova cena nasce com um slot e o atalho livre seguinte.
+- `Ctrl+Alt+PageUp` / `Ctrl+Alt+PageDown` (capturáveis como `scenePrev` /
+  `sceneNext`) circulam entre as cenas com wrap-around.
+- O HUD mostra `Cena 2/3` no cabeçalho; com uma cena só a pílula some.
+- Trocar de cena é local: só muda qual slot cada número ativa. Nomes duplicados
+  de cena são recusados (sem caixa/espaços), até `MAX_SCENES`. A validação de
+  atalho considera **só a cena ativa** + as teclas globais: cenas diferentes
+  podem repetir o combo de slot, pois só a ativa é registrada.
+- **Escopo do `/pair`**: importar um `ocrpair:` substitui **apenas a cena ativa**
+  (nome, slots, `activeSlot`); as demais cenas ficam intactas. O webhook, o
+  secret e o DM vêm do código e valem para o app todo.
+- A bandeja tem um submenu de cena (a ativa marcada) e o `hudSnapshot` leva
+  `scene` + `compact`.
 
 ### 2.6 Bandeja
 
@@ -127,6 +144,18 @@ não dependa de um pacote separado.
   resto. As janelas usam `contextIsolation: true`, `nodeIntegration: false`,
   `sandbox: true`, sem devtools nem webview.
 
+### 2.9 HUD compacto
+
+**Feito na 1.2.0.**
+
+- `hud.compact` (boolean, persistido) decide o tamanho: **120 px** no compacto,
+  a altura normal (`hudHeightForSlots`: 160..260) no expandido.
+- Clicar em qualquer ponto do cartão fora do campo de NPC manda
+  `hud:toggle-compact`; o main grava o config, reajusta os limites e reemite o
+  estado. O modo NPC força expandido.
+- No compacto o cartão recebe `data-compact="true"`, o CSS esconde `#slotStrip` e
+  o rótulo cresce; cor, nome, status e a pílula de cena continuam visíveis.
+
 ## 3. Modelo de config alvo
 
 ```json
@@ -138,16 +167,16 @@ não dependa de um pacote separado.
   "alwaysOnTop": true,
   "hud": {
     "enabled": true,
+    "position": "bottom-right",
     "hideAfterMs": 3000,
-    "x": 40,
-    "y": 40,
-    "opacity": 0.92
+    "compact": false
   },
   "hotkeys": {
     "dm": "Control+Alt+0",
     "npc": "Control+Alt+N",
     "resend": "Control+Alt+R",
-    "pause": "Control+Alt+P"
+    "sceneNext": "Control+Alt+PageDown",
+    "scenePrev": "Control+Alt+PageUp"
   },
   "scenes": [
     {
@@ -169,8 +198,14 @@ Regras:
 - Atalhos são canônicos: modificadores `Control, Alt, Shift, Super`, nessa ordem.
 - Migração: config v1 (sem `scenes`/`hud`) vira uma cena `principal` com os slots
   atuais; `normalizeConfig` já faz o caminho sem perder dados.
-- Duplicata é proibida no conjunto todo (todos os slots de todas as cenas +
-  dm + npc + resend + pause).
+- Duplicata é proibida **dentro da cena ativa** (todos os slots dela, incluindo
+  atalhos desativados só quando vazios) somada a dm + npc + resend + sceneNext +
+  scenePrev. Duas cenas podem repetir o mesmo combo de slot: só a cena ativa é
+  registrada, e trocar de cena rebind a faixa.
+- `hud.compact` (boolean) alterna o cartão do HUD: `true` = 120 px sem faixa de
+  slots; `hud.position` é o canto e `hideAfterMs` o tempo até sumir.
+- O roster plano (`slots`/`activeSlot` na raiz) continua como **espelho vivo** da
+  cena ativa enquanto a UI de cena não foi migrada por completo.
 - Em disco o segredo não aparece como `"secret"`: vira `"secretEnc"` (base64 do
   blob do `safeStorage`). Só quando a cifra não está disponível ele fica em
   `"secret"` com `"secretPlain": true`.
@@ -193,6 +228,6 @@ prometer confirmação.
 | 2 | HUD separado, frameless, always-on-top, fade em 3 s, faixa adaptativa de slots, `activeSlot` persistido | **feito** (1.0.x) |
 | 3 | NPC no HUD com `create` atômico; nomes duplicados recusados | **feito** (1.1.0) |
 | 4 | Configuração em abas | falta |
-| 5 | Cenas (páginas de 9, PageUp/PageDown), bandeja com modo e pausa | falta |
+| 5 | Cenas (páginas de slots, atalhos de ciclo, barra de cena, submenu na bandeja) + HUD compacto + `/pair` só na cena ativa | **feito** (1.2.0) |
 | 6 | Instalador electron-builder (NSIS existe; **tudo-em-um** falta), export/import de config | parcial |
 | 7 | Canal de retorno (Tailscale ou equivalente) e status "aplicado" | falta |

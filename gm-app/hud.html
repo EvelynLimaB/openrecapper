@@ -89,12 +89,28 @@
         color: var(--text);
         background: rgba(255, 255, 255, 0.08);
       }
+      /* Scene pill: `Cena 2/3`; the renderer hides it when only one scene exists. */
+      .sceneTag {
+        flex: 0 0 auto;
+        padding: 1px 6px;
+        border: 1px solid var(--line);
+        border-radius: 999px;
+        font-size: 9px;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        color: var(--muted);
+        white-space: nowrap;
+      }
+      .sceneTag[hidden] {
+        display: none;
+      }
       #body {
         display: flex;
         gap: 10px;
         padding: 6px 12px 4px;
         flex: 1 1 auto;
         min-height: 0;
+        cursor: pointer;
       }
       #colorBar {
         width: 5px;
@@ -176,6 +192,17 @@
       #slotStrip .slot.active .num {
         color: var(--accent, #4f9cf0);
       }
+      /* Compact mode (card click): no slot strip, taller label. Main pins the
+         window to HUD_COMPACT_HEIGHT (120 px) while this attribute is set. */
+      #hudCard[data-compact='true'] #slotStrip {
+        display: none;
+      }
+      #hudCard[data-compact='true'] #body {
+        padding-bottom: 10px;
+      }
+      #hudCard[data-compact='true'] #labelName {
+        font-size: 28px;
+      }
       #npcBox {
         display: none;
         flex: 0 0 auto;
@@ -214,10 +241,11 @@
     </style>
   </head>
   <body>
-    <div id="hudCard" data-mode="normal">
+    <div id="hudCard" data-mode="normal" data-compact="false">
       <div id="dragBar">
         <span class="dot"></span>
         <span class="caption" id="hudCaption">OpenRecapper</span>
+        <span class="sceneTag" id="sceneTag" hidden></span>
         <button id="hudClose" type="button" title="Fechar HUD" aria-label="Fechar HUD">×</button>
       </div>
       <div id="body">
