@@ -12,6 +12,11 @@ optionally emails it to your group.
 > inviting *that* (see [Setup](#setup) and [DISCORD_SETUP.md](DISCORD_SETUP.md)),
 > not clicking an invite to someone else's bot.
 
+> **Not technical / on Windows?** Follow [`SETUP.md`](SETUP.md) instead: it is a
+> no-terminal walkthrough (download the release image, run `setup.ps1`, `/record`,
+> `/pair`, install the GM app). The rest of this file assumes you run your own
+> Node.js host.
+
 ## Features
 
 - **`/record`** — Start recording a voice channel (required `channel:` and `name:` picker). Usable by server managers or users granted access with `/record-access grant`.
@@ -49,14 +54,14 @@ optionally emails it to your group.
 
 ## GM desktop app
 
-A small Electron tray app for the GM (current version **1.1.0**) lives in
+A small Electron tray app for the GM (current version **1.2.0**) lives in
 [`gm-app/`](gm-app/). It runs on the GM's own machine and talks to the bot only
 by POSTing signed commands to a webhook in a private control channel — no
 gateway round-trip, and nothing listening for inbound connections.
 
 Setup is two steps: run `/pair` in the server (needs Manage Server) to get a
 one-time setup code, then paste that code into the app. The app fills in the
-webhook URL, the shared secret, and the DM. The secret is kept encrypted with
+webhook URL and the shared secret, and sets the DM (Narrator) for that server. The secret is kept encrypted with
 the OS keystore (`safeStorage`) when the platform provides one; only where that
 is unavailable is it stored in plain text, flagged as `secretPlain`, and the app
 warns about it. Creating an NPC sends a single **atomic `create`** command — the
@@ -164,7 +169,7 @@ host but **outbound HTTPS**: no open ports, no port forwarding, no VPN.
    If you only have the container (no Node or `tsx` on the host), register from
    inside it instead — the process exits before contacting the gateway:
    ```bash
-   podman run --rm --env-file .env localhost/openrecapper:1.3.0 node dist/index.js --register
+   podman run --rm --env-file .env localhost/openrecapper:1.4.0 node dist/index.js --register
    ```
    `npm run register` and `--register` run the same `registerCommands()` code.
 
@@ -195,7 +200,7 @@ and prints the next steps. Use `setup.ps1 -Help` for usage or
 Two kinds of release are published:
 
 - **`gm-app`** — the GM desktop app installer, `OpenRecapper-GM-Setup-<version>.exe`
-  (current **1.1.0**).
+  (current **1.2.0**).
 - **Bot image** — from **1.3.0** on, the bot release ships the container image as
   a tar for machines without a build toolchain:
   ```bash
@@ -210,9 +215,12 @@ though the bot is muted), Send Messages, Attach Files, Embed Links, Read Message
 History. (Use Slash Commands is granted by the `applications.commands` scope, not
 a permission bit.)
 
-The optional control bridge needs **View Channel** and **Manage Messages** on its
-private channel, and `/pair` needs **Manage Webhooks** there as well — neither is
-part of the integer above.
+The GM control bridge lives in a private channel with a webhook. `/pair` creates
+both when the bot has **Manage Channels** (create the channel) and **Manage
+Webhooks** (create the webhook inside it) — neither is part of `3263488`; the
+combined integer is `540134416`. Keep that channel private: anyone who can post a
+webhook message in it can move the GM's speaking labels. Whoever runs `/pair`
+also needs **Manage Server**.
 
 OAuth2 scopes: `bot`, `applications.commands`.
 

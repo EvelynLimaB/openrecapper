@@ -4,7 +4,8 @@
 
 1. Go to [Discord Developer Portal](https://discord.com/developers/applications)
 2. Click **"New Application"** → name it (e.g., "OpenRecapper") → **Create**
-3. Note the **Application ID** — this is your `DISCORD_CLIENT_ID`
+3. Note the **Application ID** — the number at the top of the page. This is your
+   `DISCORD_CLIENT_ID`.
 
 ## 2. Create the Bot User
 
@@ -34,8 +35,20 @@ The bot needs these permissions:
 | Attach Files | Upload transcript & audio files |
 | Embed Links | Render R2 download links posted in results |
 | Read Message History | Context for the transcript channel |
+| Manage Channels | `/pair` creates the private `#openrecapper-control` channel |
+| Manage Webhooks | `/pair` creates the webhook inside that channel |
 
-**Permission integer:** `3263488`
+**Permission integer:** `3263488` — View Channel, Connect, Speak, Send Messages,
+Attach Files, Embed Links, Read Message History. This is enough to record.
+
+**Permission integer with `/pair` provisioning:** `540134416` — the same set plus
+**Manage Channels** and **Manage Webhooks**. Use this one if you want `/pair` to
+create the GM control channel and its webhook automatically; without it `/pair`
+still works, but it tells you to create the channel by hand and set
+`CONTROL_CHANNEL_ID`.
+
+> The person who runs `/pair` also needs **Manage Server** on the guild. That is a
+> *user* permission, not part of the bot's integer.
 
 ## 4. Generate the Invite URL
 
@@ -43,19 +56,24 @@ The bot needs these permissions:
 2. Select scopes:
    - ✅ `bot`
    - ✅ `applications.commands`
-3. Select bot permissions (see table above), or use this direct URL:
+3. Select bot permissions (see table above), or use this direct URL (this one
+   includes Manage Channels + Manage Webhooks, i.e. `/pair` provisioning):
 
 ```
-https://discord.com/api/oauth2/authorize?client_id=YOUR_CLIENT_ID&permissions=3263488&scope=bot%20applications.commands
+https://discord.com/api/oauth2/authorize?client_id=YOUR_CLIENT_ID&permissions=540134416&scope=bot%20applications.commands
 ```
 
 4. Replace `YOUR_CLIENT_ID` with your Application ID
-5. Open the URL → select your server → **Authorize**
+5. Open the URL → select your server → **Authorize**. You should then see the bot
+   in the server's member list (it stays offline until you start it).
 
 ## 5. Set Up Environment
 
 ```bash
-cp .env.example .env
+cp .env.example .env        # macOS / Linux / Git Bash
+```
+```powershell
+Copy-Item .env.example .env  # Windows PowerShell
 ```
 
 Edit `.env` and fill in the three required values:
@@ -88,7 +106,8 @@ npm run register
 npm run dev
 ```
 
-You should see: `✅ Logged in as YourBot#1234`
+You should see: `✅ Logged in as <your-bot-name>` (Discord no longer prints a
+`#1234` discriminator).
 
 ## 7. Token Management Best Practices
 
@@ -105,5 +124,6 @@ You should see: `✅ Logged in as YourBot#1234`
 | "Missing Access" | Bot lacks permissions — re-invite with correct perms |
 | "Unknown Channel" | Bot isn't in the server with that channel |
 | Commands not showing | Run `npm run register` and wait ~1 hour for global propagation |
-| No audio captured | Ensure "Use Voice Activity" perm + users aren't server-muted |
+| No audio captured | Check the bot has **Connect** + **Speak**; make sure users aren't server-muted and aren't alone in an empty channel |
+| `/pair` says permissions are missing | Grant **Manage Channels** + **Manage Webhooks**, or create a private channel and set `CONTROL_CHANNEL_ID` in `.env` |
 | Transcription errors | Check `DEEPGRAM_API_KEY` + Deepgram account billing status |

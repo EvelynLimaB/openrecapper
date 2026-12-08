@@ -22,7 +22,7 @@
   Descreve o que seria feito (inclusive os comandos podman) e sai sem executar.
 
 .PARAMETER ImageTag
-  Imagem a usar. Padrao: openrecapper:1.3.0 (ou a tag encontrada no .tar).
+  Imagem a usar. Padrao: openrecapper:1.4.0 (ou a tag encontrada no .tar).
 
 .PARAMETER ContainerName
   Nome do container. Padrao: openrecapper.
@@ -37,7 +37,7 @@
 param(
   [switch]$Help,
   [switch]$WhatIf,
-  [string]$ImageTag = 'openrecapper:1.3.0',
+  [string]$ImageTag = 'openrecapper:1.4.0',
   [string]$ContainerName = 'openrecapper'
 )
 
@@ -329,9 +329,14 @@ Write-Host ''
 Write-Host 'Pronto. Proximos passos:' -ForegroundColor Cyan
 Write-Host "  1. Convide o bot: Developer Portal > OAuth2 > URL Generator,"
 Write-Host '     escopos bot + applications.commands, permissoes:'
-Write-Host '     View Channels, Send Messages, Manage Channels, Manage Webhooks, Connect, Speak.'
-Write-Host '  2. No Discord, entre em um canal de voz e rode /record.'
-Write-Host '  3. Rode /pair e cole o codigo no app do GM (Import).'
+Write-Host '     View Channels, Send Messages, Read Message History, Attach Files, Embed Links,'
+Write-Host '     Manage Channels, Manage Webhooks, Connect, Speak.'
+Write-Host '  2. No Discord, crie os canais #legendas e #transcricao.'
+Write-Host '  3. Entre em um canal de voz e rode:'
+Write-Host '     /record channel:<canal de voz> name:<nome da mesa>'
+Write-Host '     (a lista de nomes vem de RECORD_MEETING_NAMES no .env)'
+Write-Host '  4. Para parar: /stop channel:<canal de voz>'
+Write-Host '  5. Rode /pair e cole o codigo no app do GM (Import).'
 Write-Host ''
 Write-Host 'Leia SETUP.md para o passo a passo completo e o que fazer se algo falhar.'
 Write-Host 'Diagnostico rapido:  podman logs --tail 50 openrecapper'
