@@ -1,8 +1,8 @@
 # Instalando o OpenRecapper (sem suporte)
 
-Este guia é para quem **nunca mexeu com Discord bot, Docker ou terminal**. São três
-partes: baixar os arquivos, criar o bot no site do Discord, e rodar **um script** no
-seu computador que faz o resto.
+Este guia é para quem **nunca mexeu com Discord bot, Docker ou terminal**. São
+quatro etapas: preparar os arquivos e as contas, criar o bot no site do Discord,
+rodar **um script** no seu computador, e fazer o primeiro teste no servidor.
 
 > Tempo estimado: 20 a 40 minutos (a maior parte é download). Depois de instalar,
 > os comandos podem levar **até ~1 hora** para aparecer no Discord na primeira vez.
@@ -14,9 +14,10 @@ seu computador que faz o resto.
 - **container** — essa imagem rodando. É o bot "ligado".
 - **Podman** — o programa que liga e desliga o container para você.
 
-> A analogia para aqui: container **não** é uma máquina virtual. Ele usa o seu
-> próprio Windows, e é por isso que o bot não aparece na lista de programas
-> instalados.
+> A analogia para aqui: o container não é um programa instalado no Windows. Ele
+> roda dentro da máquina Linux que o Podman Desktop cria uma vez — e é por isso
+> que o bot não aparece na lista de programas instalados, só nas configurações do
+> Podman.
 
 ---
 

@@ -335,7 +335,14 @@ Write-Host "  1. Convide o bot: Developer Portal > OAuth2 > URL Generator,"
 Write-Host '     escopos bot + applications.commands, permissoes:'
 Write-Host '     View Channels, Send Messages, Read Message History, Attach Files, Embed Links,'
 Write-Host '     Manage Channels, Manage Webhooks, Connect, Speak.'
-Write-Host '  2. No Discord, crie os canais #legendas e #transcricao.'
+$captionsChannel = Get-EnvValue $envPath 'LIVE_CAPTIONS_CHANNEL_NAME'
+$transcriptChannel = Get-EnvValue $envPath 'TRANSCRIPT_CHANNEL_NAME'
+if (-not $captionsChannel) { $captionsChannel = 'legendas' }
+if ($transcriptChannel) {
+  Write-Host "  2. No Discord, crie os canais de texto #$captionsChannel e #$transcriptChannel (nome exato)."
+} else {
+  Write-Host "  2. No Discord, crie o canal de texto #$captionsChannel (nome exato)."
+}
 Write-Host '  3. Entre em um canal de voz e rode:'
 Write-Host '     /record channel:<canal de voz> name:<nome da mesa>'
 Write-Host '     (a lista de nomes vem de RECORD_MEETING_NAMES no .env)'

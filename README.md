@@ -13,9 +13,9 @@ optionally emails it to your group.
 > not clicking an invite to someone else's bot.
 
 > **Not technical / on Windows?** Follow [`SETUP.md`](SETUP.md) instead: it is a
-> no-terminal walkthrough (download the release image, run `setup.ps1`, `/record`,
-> `/pair`, install the GM app). The rest of this file assumes you run your own
-> Node.js host.
+> one-command walkthrough (download the release image, run `setup.ps1`, `/record`,
+> `/pair`, install the GM app) that assumes no prior terminal knowledge. The rest
+> of this file assumes you run your own Node.js host.
 
 ## Features
 
@@ -61,7 +61,8 @@ gateway round-trip, and nothing listening for inbound connections.
 
 Setup is two steps: run `/pair` in the server (needs Manage Server) to get a
 one-time setup code, then paste that code into the app. The app fills in the
-webhook URL and the shared secret, and sets the DM (Narrator) for that server. The secret is kept encrypted with
+webhook URL and the shared secret, and stores the DM (Narrator) the bot resolved
+for that server (it may be empty). The secret is kept encrypted with
 the OS keystore (`safeStorage`) when the platform provides one; only where that
 is unavailable is it stored in plain text, flagged as `secretPlain`, and the app
 warns about it. Creating an NPC sends a single **atomic `create`** command — the
@@ -218,8 +219,9 @@ a permission bit.)
 The GM control bridge lives in a private channel with a webhook. `/pair` creates
 both when the bot has **Manage Channels** (create the channel) and **Manage
 Webhooks** (create the webhook inside it) — neither is part of `3263488`; the
-combined integer is `540134416`. Keep that channel private: anyone who can post a
-webhook message in it can move the GM's speaking labels. Whoever runs `/pair`
+combined integer is `540134416`. Keep that channel private and treat the `/pair`
+code as a password: every command is HMAC-signed with the control secret, so
+whoever holds that secret can move the GM's speaking labels. Whoever runs `/pair`
 also needs **Manage Server**.
 
 OAuth2 scopes: `bot`, `applications.commands`.

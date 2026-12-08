@@ -43,9 +43,9 @@ Attach Files, Embed Links, Read Message History. This is enough to record.
 
 **Permission integer with `/pair` provisioning:** `540134416` — the same set plus
 **Manage Channels** and **Manage Webhooks**. Use this one if you want `/pair` to
-create the GM control channel and its webhook automatically; without it `/pair`
-still works, but it tells you to create the channel by hand and set
-`CONTROL_CHANNEL_ID`.
+create the GM control channel and its webhook automatically. Without them,
+`/pair` cannot produce a code yet: create the private channel by hand, set
+`CONTROL_CHANNEL_ID` in `.env`, restart the bot, then run `/pair` again.
 
 > The person who runs `/pair` also needs **Manage Server** on the guild. That is a
 > *user* permission, not part of the bot's integer.
