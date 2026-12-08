@@ -106,8 +106,8 @@ npm run register
 npm run dev
 ```
 
-You should see: `✅ Logged in as <your-bot-name>` (Discord no longer prints a
-`#1234` discriminator).
+You should see: `✅ Logged in as <your-bot-name>#<discriminator>` (bot accounts
+keep the four-digit discriminator).
 
 ## 7. Token Management Best Practices
 

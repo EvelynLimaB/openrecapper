@@ -2,6 +2,7 @@ node_modules/
 dist/
 recordings/
 data/
+data.bak-*/
 .env
 .env.bak-*
 openrecapper-image.tar
