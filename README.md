@@ -198,7 +198,9 @@ and prints the next steps. Use `setup.ps1 -Help` for usage or
 
 ## Releases
 
-Two kinds of release are published:
+Two kinds of release are published — currently at
+<https://github.com/EvelynLimaB/openrecapper/releases> (`v1.4.0` for the bot,
+`v1.2.0-gm-app` for the app), pending promotion to this repository's releases:
 
 - **`gm-app`** — the GM desktop app installer, `OpenRecapper-GM-Setup-<version>.exe`
   (current **1.2.0**).
@@ -207,7 +209,9 @@ Two kinds of release are published:
   ```bash
   podman load -i openrecapper-image.tar
   ```
-  Building from the [`Dockerfile`](Dockerfile) still works as before.
+  The same release also carries `openrecapper-setup.zip` (`setup.ps1` +
+  `.env.example`), so an operator downloads the installer and the image from one
+  page. Building from the [`Dockerfile`](Dockerfile) still works as before.
 
 ## Bot permissions
 

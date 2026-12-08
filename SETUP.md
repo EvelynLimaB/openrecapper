@@ -45,27 +45,34 @@ rodar **um script** no seu computador, e fazer o primeiro teste no servidor.
 
 ### De onde baixar cada arquivo
 
-Cada link abaixo já abre o download:
+Tudo sai da mesma página: <https://github.com/EvelynLimaB/openrecapper/releases>.
+"*Assets*" é a lista de arquivos que abre embaixo de cada versão.
 
-| Arquivo | Link |
-| --- | --- |
-| `openrecapper-image.tar` | <https://github.com/EvelynLimaB/openrecapper/releases/download/v1.4.0/openrecapper-image.tar> |
-| ZIP do projeto (`setup.ps1` + `.env.example`) | <https://github.com/EvelynLimaB/openrecapper/archive/refs/heads/main.zip> |
-| `OpenRecapper-GM-Setup-1.2.0.exe` | <https://github.com/EvelynLimaB/openrecapper/releases/download/v1.2.0-gm-app/OpenRecapper-GM-Setup-1.2.0.exe> |
+| Versão | Arquivo | Para quê |
+| --- | --- | --- |
+| `v1.4.0` | `openrecapper-setup.zip` | contém `setup.ps1` e `.env.example` |
+| `v1.4.0` | `openrecapper-image.tar` | o bot (753 MB) |
+| `v1.2.0-gm-app` | `OpenRecapper-GM-Setup-1.2.0.exe` | só para mesas de RPG |
 
-Se preferir navegar, a página de releases é
-<https://github.com/EvelynLimaB/openrecapper/releases> — "*Assets*" é a lista de
-arquivos que abre embaixo de cada versão.
+Links diretos:
+
+- setup: <https://github.com/EvelynLimaB/openrecapper/releases/download/v1.4.0/openrecapper-setup.zip>
+- imagem: <https://github.com/EvelynLimaB/openrecapper/releases/download/v1.4.0/openrecapper-image.tar>
+- app: <https://github.com/EvelynLimaB/openrecapper/releases/download/v1.2.0-gm-app/OpenRecapper-GM-Setup-1.2.0.exe>
 
 **Monte a pasta assim:**
 
-1. Baixe o ZIP do projeto, clique com o botão direito nele → **Extrair tudo**.
-2. Mova `setup.ps1` e `.env.example` para `C:\OpenRecapper`.
-3. Mova o `openrecapper-image.tar` para essa mesma pasta. **Não** extraia e não
-   abra o `.tar` — ele é usado como está.
+1. Crie a pasta `C:\OpenRecapper`.
+2. Baixe o `openrecapper-setup.zip`, clique com o botão direito → **Extrair tudo** e
+   escolha `C:\OpenRecapper` como destino.
+3. Baixe o `openrecapper-image.tar` e **mova** para `C:\OpenRecapper`. **Não**
+   extraia e não abra o `.tar` — ele é usado como está.
 
 **Critério:** ao abrir `C:\OpenRecapper`, você vê lado a lado `setup.ps1`,
 `.env.example` e `openrecapper-image.tar`.
+
+> Os arquivos acima são publicados nessa página de releases. O código-fonte do
+> projeto fica em outro repositório — quem só quer instalar não precisa dele.
 
 ---
 
@@ -248,6 +255,7 @@ antigo continua valendo.
 | `/record` não deixa escolher o nome da mesa | A lista vem de `RECORD_MEETING_NAMES` no `.env`. Ajuste, salve e rode o `setup.ps1` de novo (o `.env` é preservado). |
 | Bot entra mas não grava áudio | Faltou **Connect/Speak** nas permissões do convite; convide de novo com a URL do passo 1.5. |
 | `/pair` diz que faltam permissões | Dê **Manage Channels** e **Manage Webhooks** ao bot, ou crie um canal privado e coloque `CONTROL_CHANNEL_ID=<id>` no `.env`. Para copiar o ID: Configurações do Discord → **Avançado** → ligue **Modo Desenvolvedor**; depois clique com o botão direito no canal → **Copiar ID**. |
+| Já tinha o bot instalado antes desta versão | O convite antigo não dava **Manage Channels**/**Manage Webhooks**. Reconvide com a URL do passo 1.5, ou crie o canal de controle à mão (linha do `/pair` acima). |
 | Bot some depois de reiniciar o PC | Ative **Start at login** no Podman Desktop (Parte 2, passo 5). |
 | Quero ver/editar a configuração | Abra `.env` com o Bloco de Notas e edite. Depois rode o `setup.ps1` de novo: ele faz backup (`.env.bak-<data>`), mantém o que você mudou e só reescreve as três credenciais. |
 
