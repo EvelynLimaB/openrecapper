@@ -23,9 +23,16 @@ seu computador que faz o resto.
 ## O que você precisa antes de começar
 
 1. **Windows** com [Podman Desktop](https://podman-desktop.io) instalado.
-   - Abra o Podman Desktop **uma vez** e aceite criar a máquina virtual quando ele
-     pedir. Isso pode demorar alguns minutos. Depois pode fechar a janela.
-2. **Os arquivos**, todos na mesma pasta no seu computador:
+   - Baixe o instalador do Windows no botão **Download** do site, execute e siga
+     **Next** até o fim.
+   - **Reinicie o computador depois de instalar** — o Podman precisa disso para
+     ligar a máquina virtual.
+   - Abra o Podman Desktop **uma vez**. Se ele pedir para instalar o **WSL2**,
+     aceite. Se aparecer erro de virtualização desabilitada, veja a tabela de
+     falhas no fim deste guia.
+   - Reserve **~5 GB livres** em disco: o download é 753 MB e a imagem ocupa mais
+     que isso depois de carregada.
+2. **Os arquivos**, todos numa pasta só (sugestão: `C:\OpenRecapper`):
    - `openrecapper-image.tar` (a imagem do bot, ~753 MB);
    - `setup.ps1` e `.env.example`;
    - `OpenRecapper-GM-Setup-1.2.0.exe` — só se você vai usar mesa de RPG.
@@ -37,18 +44,27 @@ seu computador que faz o resto.
 
 ### De onde baixar cada arquivo
 
-Página de releases: <https://github.com/EvelynLimaB/openrecapper/releases>
+Cada link abaixo já abre o download:
 
-- **Bot** — abra a release **`v1.4.0`** → em *Assets*, baixe
-  `openrecapper-image.tar`.
-- **Script** — baixe o ZIP do projeto:
-  <https://github.com/EvelynLimaB/openrecapper/archive/refs/heads/main.zip>.
-  Descompacte e use o `setup.ps1` e o `.env.example` da raiz. (O `.tar` **não** vem
-  nesse ZIP — são dois downloads.)
-- **App do GM** — abra a release **`v1.2.0-gm-app`** → baixe
-  `OpenRecapper-GM-Setup-1.2.0.exe`.
+| Arquivo | Link |
+| --- | --- |
+| `openrecapper-image.tar` | <https://github.com/EvelynLimaB/openrecapper/releases/download/v1.4.0/openrecapper-image.tar> |
+| ZIP do projeto (`setup.ps1` + `.env.example`) | <https://github.com/EvelynLimaB/openrecapper/archive/refs/heads/main.zip> |
+| `OpenRecapper-GM-Setup-1.2.0.exe` | <https://github.com/EvelynLimaB/openrecapper/releases/download/v1.2.0-gm-app/OpenRecapper-GM-Setup-1.2.0.exe> |
 
-Deixe o `.tar` na **mesma pasta** do `setup.ps1`, senão o script não acha a imagem.
+Se preferir navegar, a página de releases é
+<https://github.com/EvelynLimaB/openrecapper/releases> — "*Assets*" é a lista de
+arquivos que abre embaixo de cada versão.
+
+**Monte a pasta assim:**
+
+1. Baixe o ZIP do projeto, clique com o botão direito nele → **Extrair tudo**.
+2. Mova `setup.ps1` e `.env.example` para `C:\OpenRecapper`.
+3. Mova o `openrecapper-image.tar` para essa mesma pasta. **Não** extraia e não
+   abra o `.tar` — ele é usado como está.
+
+**Critério:** ao abrir `C:\OpenRecapper`, você vê lado a lado `setup.ps1`,
+`.env.example` e `openrecapper-image.tar`.
 
 ---
 
@@ -89,27 +105,30 @@ Deepgram**. Não cole nenhum deles em canal público.
 
 1. Abra o **PowerShell**: menu Iniciar → digite `PowerShell` → Enter.
    (Serve o PowerShell normal; não precisa ser administrador.)
-2. Leve o PowerShell até a pasta dos arquivos:
+2. Leve o PowerShell até a pasta dos arquivos. Digite `cd ` **com espaço no fim** e
+   arraste a pasta para a janela, ou digite o caminho:
 
    ```powershell
-   cd "C:\caminho\da\pasta"
+   cd "C:\OpenRecapper"
    ```
 
-   Dica: em vez de digitar o caminho, arraste a pasta para dentro da janela do
-   PowerShell e aperte Enter. **Critério:** a linha de comando passa a mostrar o
-   caminho da pasta.
+   Aperte Enter. **Critério:** o começo da linha passa a terminar em
+   `...\OpenRecapper>`. Se continuar em `C:\Users\seu-nome>`, o caminho não entrou.
 
-3. Rode o script:
+3. Rode o script — na primeira vez, **só este comando**:
 
    ```powershell
    powershell -NoProfile -ExecutionPolicy Bypass -File setup.ps1
    ```
 
+   Se der erro, **não feche a janela**: o texto vermelho é o diagnóstico.
+
    Alternativa: clique com o botão direito em `setup.ps1` → **Mostrar mais opções**
    → **Executar com PowerShell**. No Windows 11 esse item nem sempre aparece, por
    isso o caminho acima é o recomendado.
 
-   Quer só ver o que ele faria, sem alterar nada?
+   As duas linhas abaixo são **opcionais** — servem para ver as opções e simular a
+   instalação sem alterar nada:
 
    ```powershell
    powershell -NoProfile -File setup.ps1 -Help
@@ -118,7 +137,8 @@ Deepgram**. Não cole nenhum deles em canal público.
 
 4. O script pergunta, **uma de cada vez**, o token, o Application ID e a chave
    Deepgram. **Nada aparece na tela enquanto você cola** — é intencional; cole com
-   `Ctrl+V` e aperte Enter.
+   `Ctrl+V` e aperte Enter. Se já existir um `.env`, ele mostra "(Enter mantém o
+   valor atual)" e você pode só apertar Enter.
 
 O script então:
 
@@ -138,48 +158,62 @@ mostrados de novo.**
    reinício automático, mas a máquina virtual do Podman só sobe se o Podman
    Desktop iniciar junto com o Windows: nas configurações do Podman Desktop,
    procure **Start at login** (iniciar com o Windows) e ative.
-   **Critério:** reinicie o computador e rode `podman ps` — deve aparecer um
-   container chamado `openrecapper` com status `Up`.
+   **Critério:** reinicie o computador, abra uma janela nova do PowerShell (menu
+   Iniciar) e rode `podman ps`. Deve aparecer um container chamado `openrecapper`
+   com status `Up` — em português, "Em execução".
 
 ---
 
 ## Parte 3 — Primeiro uso no Discord
 
-1. Crie dois canais de texto no servidor: **`#legendas`** e **`#transcrição`**.
-   São os nomes padrão; se preferir outros, ajuste `LIVE_CAPTIONS_CHANNEL_NAME` e
-   `TRANSCRIPT_CHANNEL_NAME` no `.env`. Se `#legendas` não existir, o bot avisa e
-   continua gravando.
-2. Entre num **canal de voz** e rode o comando completo:
+1. Crie dois canais de **texto** no servidor: clique no **+** ao lado de uma
+   categoria → **Canal de texto**.
+   - `legendas` — minúsculo, sem acento;
+   - `transcrição` — exatamente assim, com acento (é o padrão do `.env`).
 
-   ```
-   /record channel:<canal de voz> name:<nome da mesa>
-   ```
+   O `#` é só como o Discord exibe o canal; não digite ele no nome. Se preferir
+   outros nomes, ajuste `LIVE_CAPTIONS_CHANNEL_NAME` e `TRANSCRIPT_CHANNEL_NAME` no
+   `.env`. Sem `#legendas`, o bot avisa e continua gravando.
+2. **Conecte-se** ao canal de voz. Depois, num canal de **texto**, digite `/record`
+   e **não** aperte Enter ainda: o Discord abre dois campos.
+   - escolha o canal de voz na primeira lista;
+   - escolha o nome da mesa na segunda.
 
-   Os dois campos são **obrigatórios** — o Discord não deixa enviar sem eles.
-   O campo `name` é uma **lista**, montada a partir de `RECORD_MEETING_NAMES` no
-   `.env` (o padrão traz só `UNNAMED-MEETING`). Para usar o nome da sua mesa:
-   abra o `.env` no Bloco de Notas, troque a linha por
-   `RECORD_MEETING_NAMES=UNNAMED-MEETING,MinhaMesa` (vírgula, sem espaço), salve e
-   rode o `setup.ps1` de novo — ele recria o container e registra os comandos com a
-   lista nova.
+   A forma escrita do comando é `/record channel:<canal> name:<mesa>`; os `<...>`
+   não se digitam — servem só para indicar o que vai ali.
+
+   A segunda lista vem de `RECORD_MEETING_NAMES` no `.env`, que por padrão traz só
+   `UNNAMED-MEETING`. Para usar o nome da sua mesa:
+   1. abra `C:\OpenRecapper\.env` com o **Bloco de Notas** (botão direito →
+      **Abrir com** → Bloco de Notas);
+   2. troque a linha por `RECORD_MEETING_NAMES=UNNAMED-MEETING,MinhaMesa`
+      (vírgula, sem espaço);
+   3. salve e rode o `setup.ps1` de novo. O `.env` existente é **preservado** — o
+      script só atualiza as três credenciais, e você pode apertar Enter em cada
+      uma para manter o valor atual.
+
+   **Critério:** depois de recriar o container, `/record` mostra `MinhaMesa` na
+   segunda lista.
 3. Fale normalmente. As legendas aparecem em `#legendas`; a primeira vez pode
    demorar alguns segundos.
-4. Rode `/stop channel:<canal de voz>` para encerrar. O bot posta o link da
-   gravação e, se a transcrição estiver pronta, o resumo. Os arquivos ficam em
-   `recordings\`.
+4. Digite `/stop`, escolha o canal de voz na lista e envie. O bot encerra, transcreve
+   e posta o link da gravação e, se a transcrição estiver pronta, o resumo. Os
+   arquivos ficam em `recordings\`.
 
 > Se ninguém falar por cerca de **20 minutos**, o bot sai e encerra sozinho. O
 > tempo é configurável em `SILENCE_TIMEOUT_MINUTES` (0 desliga esse limite).
 
 ### Ligar o app do GM (opcional, para mesas de RPG)
 
-1. Instale o `OpenRecapper-GM-Setup-1.2.0.exe` que você baixou na etapa dos
-   arquivos e abra. Ele fica na bandeja do sistema, perto do relógio.
+1. Instale o `OpenRecapper-GM-Setup-1.2.0.exe` e abra. Se o Windows mostrar
+   "O Windows protegeu o seu PC", clique em **Mais informações** →
+   **Executar assim mesmo**. O app fica na bandeja do sistema, perto do relógio
+   (pode estar escondido no **^**).
 2. No Discord, rode **`/pair`** num canal de texto. Você precisa ser dono do
    servidor ou ter **Gerenciar Servidor**.
 3. O bot cria o canal privado **`#openrecapper-control`** (só o bot e você veem) e
    responde com um **código** de uma linha.
-4. No app: **Import** → cole o código → confirme.
+4. Na janela do app, clique em **Import**, cole o código e confirme.
 5. Pronto: os atalhos do app trocam o personagem que está falando, e as legendas
    saem com o nome certo.
 
@@ -202,17 +236,19 @@ antigo continua valendo.
 | Sintoma | O que fazer |
 | --- | --- |
 | "podman não foi encontrado" | Instale o Podman Desktop, abra uma vez, feche e abra o PowerShell de novo. |
+| O Podman pede WSL2 ou fala em virtualização | Aceite instalar o WSL2. Se disser que a virtualização está desabilitada, reinicie e ative **Virtualization** (Intel) ou **SVM** (AMD) na BIOS — sem isso o Podman não liga a máquina virtual. |
 | "A imagem ... não existe" | Confirme que `openrecapper-image.tar` está na mesma pasta do `setup.ps1`. Se o erro citar outra tag, veja o nome real com `podman images`. |
 | "o registro dos comandos falhou" | Token ou Application ID errado. Rode o script de novo e cole os valores atuais quando ele perguntar. |
 | Não sei onde digitar os comandos `podman ...` | Menu Iniciar → `PowerShell` → Enter. Pode ser de qualquer pasta. |
+| O Windows bloqueou o instalador do app | Clique em **Mais informações** → **Executar assim mesmo**. |
 | Container para logo em seguida | `podman logs --tail 50 openrecapper`. Erros comuns: `Missing required env vars` (faltou algo no `.env`) ou token inválido (gere um novo no portal e rode o script de novo). |
 | `/record` não aparece no Discord | Os comandos globais podem levar até ~1 hora para propagar na primeira vez. Reinicie o app do Discord. |
 | `/record` diz que falta permissão | Você precisa ser dono do servidor ou ter **Gerenciar Servidor**, ou receber acesso com `/record-access grant` de um admin. |
-| `/record` não deixa escolher o nome da mesa | A lista vem de `RECORD_MEETING_NAMES` no `.env`. Ajuste, salve e rode o `setup.ps1` de novo. |
+| `/record` não deixa escolher o nome da mesa | A lista vem de `RECORD_MEETING_NAMES` no `.env`. Ajuste, salve e rode o `setup.ps1` de novo (o `.env` é preservado). |
 | Bot entra mas não grava áudio | Faltou **Connect/Speak** nas permissões do convite; convide de novo com a URL do passo 1.5. |
 | `/pair` diz que faltam permissões | Dê **Manage Channels** e **Manage Webhooks** ao bot, ou crie um canal privado e coloque `CONTROL_CHANNEL_ID=<id>` no `.env`. Para copiar o ID: Configurações do Discord → **Avançado** → ligue **Modo Desenvolvedor**; depois clique com o botão direito no canal → **Copiar ID**. |
 | Bot some depois de reiniciar o PC | Ative **Start at login** no Podman Desktop (Parte 2, passo 5). |
-| Quero ver/editar a configuração | Abra `.env` com o Bloco de Notas. Depois de editar, rode o `setup.ps1` de novo (ele faz backup do `.env` como `.env.bak-<data>`). |
+| Quero ver/editar a configuração | Abra `.env` com o Bloco de Notas e edite. Depois rode o `setup.ps1` de novo: ele faz backup (`.env.bak-<data>`), mantém o que você mudou e só reescreve as três credenciais. |
 
 ### Onde ficam as coisas
 

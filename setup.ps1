@@ -213,16 +213,20 @@ $deepgram = Read-Validated 'DEEPGRAM_API_KEY (console.deepgram.com)' $currentDg 
 # ---------------------------------------------------------------------------
 Write-Step 'Criando .env'
 
-if (-not (Test-Path -LiteralPath $examplePath)) {
-  Write-Bad "Nao encontrei .env.example nesta pasta ($root)."
-  exit 1
-}
-
+# Preserva o que o operador ja editou: se o .env existe, ele e a base; o
+# .env.example so e usado na primeira instalacao.
 if (Test-Path -LiteralPath $envPath) {
   $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
   $backup = Join-Path $root ".env.bak-$stamp"
   Copy-Item -LiteralPath $envPath -Destination $backup -Force
   Write-Ok "backup do .env anterior em .env.bak-$stamp"
+  $sourcePath = $envPath
+  Write-Host '   o .env existente sera mantido; so as tres credenciais sao atualizadas.'
+} elseif (Test-Path -LiteralPath $examplePath) {
+  $sourcePath = $examplePath
+} else {
+  Write-Bad "Nao encontrei .env nem .env.example nesta pasta ($root)."
+  exit 1
 }
 
 $placeholders = @{
@@ -231,7 +235,7 @@ $placeholders = @{
   'DEEPGRAM_API_KEY' = $deepgram
 }
 $written = @{}
-$lines = foreach ($line in (Get-Content -LiteralPath $examplePath -Encoding UTF8)) {
+$lines = foreach ($line in (Get-Content -LiteralPath $sourcePath -Encoding UTF8)) {
   $matchedKey = $null
   foreach ($key in $placeholders.Keys) {
     if ($line -match "^\s*$([regex]::Escape($key))\s*=") { $matchedKey = $key; break }
