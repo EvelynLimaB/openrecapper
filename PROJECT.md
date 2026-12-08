@@ -63,7 +63,7 @@ Evidência bruta em `D:\RPG\openrecapper-r7-evidence\`.
 - Teclado numérico mapeado por tecla física (`num0`–`num9`, `numadd`, `numsub`, `nummult`,
   `numdiv`, `numdec`).
 
-### Instalação e provisionamento — bot `1.3.0` / app `1.1.0`
+### Instalação e provisionamento — bot `1.4.0` / app `1.2.0`
 
 - **NPC atômico**: o app manda um único `create` (`{ cmd: 'create', name, color, at, id }`)
   e o bot registra e ativa com o mesmo timestamp — um `add` sem `as` não pode mais
@@ -88,9 +88,9 @@ Evidência bruta em `D:\RPG\openrecapper-r7-evidence\`.
 | `main` | Branch principal, publicado no `origin`; base do trabalho em `b87654a` (contagem em `git log`) |
 | `stability/p0` | `baf9584` — só os 19 commits de estabilidade |
 | `feat/character-mode` | `ecc3f09` — diff isolado das features de personagem |
-| Bot | `1.3.0` (`package.json`); release traz a imagem em tar para `podman load` |
-| App | `1.1.0` (`gm-app/package.json`), Electron 38 |
-| Releases | `gm-app` (`OpenRecapper-GM-Setup-1.1.0.exe`) e bot `1.3.0` (imagem em tar) |
+| Bot | `1.4.0` (`package.json`); release traz a imagem em tar para `podman load` |
+| App | `1.2.0` (`gm-app/package.json`), Electron 38 |
+| Releases | `gm-app` (`OpenRecapper-GM-Setup-1.2.0.exe`) e bot `1.4.0` (imagem em tar) |
 | Instalação | `setup.ps1` (`-Help`, `-WhatIf`) + `SETUP.md` para operador não técnico |
 | Produção | imagem `localhost/openrecapper:<tag>`, container `openrecapper` |
 | Montagens | `recordings/` e `data/` (obrigatórias) |
